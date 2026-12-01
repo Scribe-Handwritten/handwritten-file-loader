@@ -95,6 +95,10 @@ fn sibling(exe: &Path, suffix: &str) -> PathBuf {
 /// Returns the path to start. The running program keeps working until it exits.
 pub fn install(rel: &Release, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Can't find the running program: {e}"))?;
+    install_to(rel, exe, progress)
+}
+
+fn install_to(rel: &Release, exe: PathBuf, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, String> {
     let new = sibling(&exe, ".new");
     let old = sibling(&exe, ".old");
 
@@ -191,5 +195,35 @@ mod tests {
         assert!(!is_newer("v0.2.0", "0.2.0"));
         assert!(!is_newer("v0.1.9", "0.2.0"));
         assert!(!is_newer("nightly", "0.2.0"));
+    }
+
+    /// Downloads the real latest release into a temp folder and swaps it over a dummy exe.
+    /// Run with: cargo test live_update -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_update() {
+        let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+        let body = agent().get(&url).header("User-Agent", USER_AGENT).call().unwrap().into_body().read_to_string().unwrap();
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let asset = &json["assets"][0];
+        let rel = Release {
+            version: json["tag_name"].as_str().unwrap().trim_start_matches('v').into(),
+            notes: json["body"].as_str().unwrap_or_default().into(),
+            page: json["html_url"].as_str().unwrap().into(),
+            asset_url: asset["browser_download_url"].as_str().unwrap().into(),
+            asset_size: asset["size"].as_u64().unwrap(),
+            sha256: asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string),
+        };
+        println!("{rel:#?}");
+        let dir = std::env::temp_dir().join(format!("hfl_upd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Handwritten File Loader.exe");
+        std::fs::write(&exe, b"old version").unwrap();
+        let out = install_to(&rel, exe.clone(), &|_, _| {}).unwrap();
+        assert_eq!(out, exe);
+        assert_eq!(std::fs::metadata(&exe).unwrap().len(), rel.asset_size);
+        assert_eq!(std::fs::read(sibling(&exe, ".old")).unwrap(), b"old version");
+        assert!(!sibling(&exe, ".new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
