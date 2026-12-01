@@ -168,7 +168,10 @@ pub struct LoaderApp {
     files: Vec<BinFile>,
     scan_summary: String,
     scan_problems: Vec<String>,
-    series_counts: BTreeMap<String, usize>,
+    /// Matches for the current search in the other chip types (shown when this type has none).
+    other_kinds: Vec<(Kind, usize)>,
+    /// Text the series filter was picked for; typing something new clears the filter.
+    series_for: String,
 
     kind: Kind,
     series: Option<String>,
@@ -203,7 +206,8 @@ impl LoaderApp {
             files: vec![],
             scan_summary: String::new(),
             scan_problems: vec![],
-            series_counts: BTreeMap::new(),
+            other_kinds: vec![],
+            series_for: String::new(),
             kind: Kind::Letters,
             series: None,
             numbers_input: String::new(),
@@ -275,54 +279,39 @@ impl LoaderApp {
         self.search_key = key;
         self.search_error = None;
 
-        // Series list only counts files that fit the current SD/USB + letters/envelopes choice.
-        self.series_counts.clear();
-        for f in self.files.iter().filter(|f| {
-            f.media == self.cfg.media
-                && f.kind == self.kind
-                && (self.cfg.include_used || !f.in_used_folder)
-                && (self.cfg.include_copies || !f.is_copy)
-        }) {
-            *self.series_counts.entry(f.series.clone()).or_default() += 1;
-        }
-        if let Some(s) = &self.series
-            && !self.series_counts.contains_key(s)
-            && self.scan_rx.is_none()
-        {
+        // A series picked for one search doesn't carry over to the next.
+        if self.series.is_some() && self.numbers_input.trim() != self.series_for {
             self.series = None;
         }
-        // Letters in the box → search by name; otherwise by file number(s).
-        if self.numbers_input.chars().any(|c| c.is_alphabetic()) {
-            self.search = catalog::search_text(
-                &self.files,
-                &self.numbers_input,
-                self.cfg.media,
-                self.kind,
-                self.series.as_deref(),
-                self.cfg.include_used,
-                self.cfg.include_copies,
-            );
-            self.selected = vec![true; self.search.matches.len()];
-            return;
-        }
-        match catalog::parse_numbers(&self.numbers_input) {
-            Ok(nums) => {
-                self.search = catalog::search(
-                    &self.files,
-                    &nums,
-                    self.cfg.media,
-                    self.kind,
-                    self.series.as_deref(),
-                    self.cfg.include_used,
-                    self.cfg.include_copies,
-                );
-            }
+        self.other_kinds = [Kind::Letters, Kind::Envelopes, Kind::Other]
+            .into_iter()
+            .filter(|&k| k != self.kind)
+            .filter_map(|k| {
+                let n = self.find(k, None).map(|o| o.matches.len()).unwrap_or(0);
+                (n > 0).then_some((k, n))
+            })
+            .collect();
+
+        match self.find(self.kind, self.series.clone()) {
+            Ok(o) => self.search = o,
             Err(e) => {
                 self.search = SearchOutcome::default();
                 self.search_error = Some(e);
             }
         }
         self.selected = vec![true; self.search.matches.len()];
+    }
+
+    /// Run the search box against one chip type. Letters in the box → by name; otherwise by number(s).
+    fn find(&self, kind: Kind, series: Option<String>) -> Result<SearchOutcome, String> {
+        let q = &self.numbers_input;
+        let (media, used, copies) = (self.cfg.media, self.cfg.include_used, self.cfg.include_copies);
+        if q.chars().any(|c| c.is_alphabetic()) {
+            Ok(catalog::search_text(&self.files, q, media, kind, series.as_deref(), used, copies))
+        } else {
+            let nums = catalog::parse_numbers(q)?;
+            Ok(catalog::search(&self.files, &nums, media, kind, series.as_deref(), used, copies))
+        }
     }
 
     // ------------------------------------------------------------ updates
@@ -751,21 +740,7 @@ impl LoaderApp {
 
         ui.add_space(8.0);
         egui::Grid::new("inputs").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label(RichText::new("3. Series").strong().size(16.0));
-            let current = self.series.clone().unwrap_or_else(|| "All series".into());
-            egui::ComboBox::from_id_salt("series").selected_text(current).width(260.0).show_ui(ui, |ui| {
-                let total: usize = self.series_counts.values().sum();
-                ui.selectable_value(&mut self.series, None, format!("All series  ({total} files)"));
-                for (s, n) in &self.series_counts {
-                    ui.selectable_value(&mut self.series, Some(s.clone()), format!("{s}  ({n} files)"));
-                }
-                if self.series_counts.is_empty() {
-                    ui.label(RichText::new(format!("No {} .{} files found", self.kind.label().to_lowercase(), self.cfg.media.ext())).weak());
-                }
-            });
-            ui.end_row();
-
-            ui.label(RichText::new("4. Number or name").strong().size(16.0));
+            ui.label(RichText::new("3. Number or name").strong().size(16.0));
             ui.add(
                 egui::TextEdit::singleline(&mut self.numbers_input)
                     .hint_text("e.g. 2345, 2347  or  Ashley Buck T1")
@@ -799,24 +774,61 @@ impl LoaderApp {
             });
         }
 
+        if let Some(sr) = self.series.clone() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Showing only {sr}")).strong());
+                if ui.small_button("✕ Show all series").clicked() {
+                    self.series = None;
+                }
+            });
+        }
         let blocking = !self.search.ambiguous.is_empty();
+        let mut pick: Option<String> = None;
         for (n, series) in &self.search.ambiguous {
-            ui.colored_label(
-                BAD_COLOR,
-                format!("⚠ {n} exists in more than one series ({}). Pick the series above.", series.join(", ")),
-            );
+            ui.horizontal(|ui| {
+                ui.colored_label(BAD_COLOR, format!("⚠ {n} is in more than one series. Which one?"));
+                for sr in series {
+                    if ui.button(RichText::new(format!("Only {sr}")).strong()).clicked() {
+                        pick = Some(sr.clone());
+                    }
+                }
+            });
+        }
+        if let Some(sr) = pick {
+            self.series = Some(sr);
+            self.series_for = self.numbers_input.trim().to_string();
         }
         let by_name = self.numbers_input.chars().any(|c| c.is_alphabetic());
-        if by_name && self.search.matches.is_empty() && self.scan_rx.is_none() {
-            ui.colored_label(
-                WARN_COLOR,
-                format!(
-                    "⚠ No {} .{} files have \"{}\" in their name. Check the spelling, or try Letters / Envelopes / Other.",
-                    self.kind.label().to_lowercase(),
-                    self.cfg.media.ext(),
-                    self.numbers_input.trim()
-                ),
-            );
+        if self.search.matches.is_empty() && self.scan_rx.is_none() {
+            if by_name {
+                ui.colored_label(
+                    WARN_COLOR,
+                    format!(
+                        "⚠ No {} .{} files have \"{}\" in their name.",
+                        self.kind.label().to_lowercase(),
+                        self.cfg.media.ext(),
+                        self.numbers_input.trim()
+                    ),
+                );
+            }
+            // Point to the type that does have it, e.g. the file is an envelope, not a letter.
+            let mut switch = None;
+            for &(k, n) in &self.other_kinds {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Found {n} in {}:", k.label().to_uppercase())).size(17.0));
+                    let btn = egui::Button::new(RichText::new(format!("Show {}", k.label().to_uppercase())).strong().color(Color32::WHITE))
+                        .fill(kind_color(k));
+                    if ui.add(btn).clicked() {
+                        switch = Some(k);
+                    }
+                });
+            }
+            if let Some(k) = switch {
+                self.kind = k;
+            }
+            if by_name && self.other_kinds.is_empty() {
+                ui.label("Check the spelling, or try fewer words (e.g. just the last name).");
+            }
         }
         if !self.search.missing.is_empty() {
             let list: Vec<String> = self.search.missing.iter().map(|n| n.to_string()).collect();

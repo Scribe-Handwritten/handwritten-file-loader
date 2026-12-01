@@ -7,7 +7,7 @@ Windows 10/11 app (Rust + egui) that loads Scribe chip files one card or drive a
 
 1. Pick **SD CARD** (`.bin` files only) or **USB DRIVE** (`.saf` files only). The choice is remembered.
 2. Pick **LETTERS**, **ENVELOPES** or **OTHER** (names, signatures, greetings…). A batch holds only one of them.
-3. Pick a series (Nurture / Bulk Nurture / Bulk QR / White Glove Service …) or leave it on "All series".
+3. (No series to pick: if a number exists in two series, e.g. Nurture and Bulk Nurture, the app asks which one.)
 4. Type file numbers, e.g. `2345, 2347` or `2345-2350`, **or part of a file name**, e.g. `Ashley Buck T1`.
    Name search matches whole words for anything with a digit (`T1` won't find `T10`) and the start of other words
    (`ash` finds `Ashley`). The record range at the end of the name is ignored.

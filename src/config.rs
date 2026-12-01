@@ -34,12 +34,15 @@ pub struct Config {
     /// UI zoom.
     pub zoom: f32,
     /// Which default folders have been added to `sources` (so new defaults reach old configs once).
+    /// Missing from older settings files, which must read as 0.
+    #[serde(default)]
     pub defaults_version: u32,
 }
 
 const WHITE_GLOVE: &str = r"G:\Shared drives\Scribe Workspace\Scribe Master Folder\Mailing Files\White Glove Service";
 /// Bump when a new default source folder is added.
-const DEFAULTS_VERSION: u32 = 2;
+/// (3: v0.3.0 wrote 2 without adding White Glove, so check again.)
+const DEFAULTS_VERSION: u32 = 3;
 
 impl Default for Config {
     fn default() -> Self {
@@ -83,16 +86,9 @@ impl Config {
         {
             let _ = std::fs::rename(&old_dir, &new_dir);
         }
-        let Some(mut cfg) = std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str::<Config>(&s).ok())
-        else {
-            return Config::default();
-        };
-        // Settings saved by an older version: add folders that became defaults since.
-        if cfg.defaults_version < 2 && !cfg.sources.iter().any(|s| s.path.eq_ignore_ascii_case(WHITE_GLOVE)) {
-            cfg.sources.push(SourceFolder { path: WHITE_GLOVE.into(), enabled: true });
-        }
-        if cfg.defaults_version < DEFAULTS_VERSION {
-            cfg.defaults_version = DEFAULTS_VERSION;
+        let Ok(json) = std::fs::read_to_string(config_path()) else { return Config::default() };
+        let Some(cfg) = Config::upgraded(&json) else { return Config::default() };
+        if !json.contains(&format!("\"defaults_version\": {DEFAULTS_VERSION}")) {
             let _ = cfg.save();
         }
         cfg
@@ -102,6 +98,16 @@ impl Config {
         std::fs::create_dir_all(app_dir())?;
         let json = serde_json::to_string_pretty(self).expect("config serializes");
         std::fs::write(config_path(), json)
+    }
+
+    /// Apply the "new default folders" upgrade to settings read from disk.
+    fn upgraded(json: &str) -> Option<Config> {
+        let mut cfg: Config = serde_json::from_str(json).ok()?;
+        if cfg.defaults_version < 3 && !cfg.sources.iter().any(|s| s.path.eq_ignore_ascii_case(WHITE_GLOVE)) {
+            cfg.sources.push(SourceFolder { path: WHITE_GLOVE.into(), enabled: true });
+        }
+        cfg.defaults_version = cfg.defaults_version.max(DEFAULTS_VERSION);
+        Some(cfg)
     }
 
     pub fn excluded_letters(&self) -> Vec<char> {
@@ -115,5 +121,36 @@ impl Config {
     /// The single drive letter to watch, if one is set.
     pub fn card_letter(&self) -> Option<char> {
         self.card_drive.chars().find(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn white_glove_count(c: &Config) -> usize {
+        c.sources.iter().filter(|s| s.path == WHITE_GLOVE).count()
+    }
+
+    #[test]
+    fn old_settings_get_white_glove_once() {
+        // Saved by v0.2.x: no defaults_version.
+        let old = r#"{"sources":[{"path":"G:\\a","enabled":true}],"auto_load":true,"zoom":1.2}"#;
+        let c = Config::upgraded(old).unwrap();
+        assert_eq!(white_glove_count(&c), 1);
+        assert!(c.auto_load, "other settings are kept");
+        assert_eq!(c.defaults_version, DEFAULTS_VERSION);
+
+        // Saved by v0.3.0 with the bug: version 2, folder missing.
+        let buggy = r#"{"sources":[{"path":"G:\\a","enabled":true}],"defaults_version":2}"#;
+        assert_eq!(white_glove_count(&Config::upgraded(buggy).unwrap()), 1);
+
+        // Already upgraded, and the user removed the folder: leave it removed.
+        let removed = r#"{"sources":[{"path":"G:\\a","enabled":true}],"defaults_version":3}"#;
+        assert_eq!(white_glove_count(&Config::upgraded(removed).unwrap()), 0);
+
+        // Round trip doesn't add a second copy.
+        let again = serde_json::to_string(&c).unwrap();
+        assert_eq!(white_glove_count(&Config::upgraded(&again).unwrap()), 1);
     }
 }
