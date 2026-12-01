@@ -6,9 +6,11 @@ Windows 10/11 app (Rust + egui) that loads Scribe chip files one card or drive a
 ## Using it
 
 1. Pick **SD CARD** (`.bin` files only) or **USB DRIVE** (`.saf` files only). The choice is remembered.
-2. Pick **LETTERS** or **ENVELOPES**. A batch holds only one of the two.
-3. Pick a series (Nurture / Bulk Nurture / Bulk QR) or leave it on "All series".
-4. Type file numbers, e.g. `2345, 2347` or `2345-2350`.
+2. Pick **LETTERS**, **ENVELOPES** or **OTHER** (names, signatures, greetings…). A batch holds only one of them.
+3. Pick a series (Nurture / Bulk Nurture / Bulk QR / White Glove Service …) or leave it on "All series".
+4. Type file numbers, e.g. `2345, 2347` or `2345-2350`, **or part of a file name**, e.g. `Ashley Buck T1`.
+   Name search matches whole words for anything with a digit (`T1` won't find `T10`) and the start of other words
+   (`ash` finds `Ashley`). The record range at the end of the name is ignored.
 5. Check the list. Each file is one SD card or USB drive. Untick any you don't want.
 6. Press **Load N files → N SD cards**, then follow the prompts:
    insert card → **Load card** → the new file is copied and verified → the old file is deleted →
@@ -36,6 +38,12 @@ Windows 10/11 app (Rust + egui) that loads Scribe chip files one card or drive a
   Failed files are never retried by themselves, so the batch can't loop.
 - Writes every load, failure and skip to `%APPDATA%\Handwritten File Loader\load_log.csv`
   (**Open load log** on the summary screen and in Settings).
+
+## Folders
+
+By default the app searches Scribe Nurture, Scribe Bulk Nurture and `Mailing Files\White Glove Service`
+(the last one is added automatically to older settings too). White Glove files don't follow
+"<Series> <Number>", so they're labeled by their name instead, e.g. `Ashley Buck T1 Envelopes - 1 of 6`.
 
 ## Settings (⚙)
 

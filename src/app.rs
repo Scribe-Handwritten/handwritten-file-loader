@@ -17,6 +17,7 @@ const OK_COLOR: Color32 = Color32::from_rgb(30, 150, 60);
 const BAD_COLOR: Color32 = Color32::from_rgb(210, 40, 40);
 const WARN_COLOR: Color32 = Color32::from_rgb(200, 140, 0);
 const MEDIA_COLOR: Color32 = Color32::from_rgb(90, 70, 160);
+const OTHER_COLOR: Color32 = Color32::from_rgb(20, 135, 135);
 
 fn cap(s: &str) -> String {
     let mut c = s.chars();
@@ -27,7 +28,7 @@ fn kind_color(k: Kind) -> Color32 {
     match k {
         Kind::Letters => LETTERS_COLOR,
         Kind::Envelopes => ENVELOPES_COLOR,
-        Kind::Other => Color32::GRAY,
+        Kind::Other => OTHER_COLOR,
     }
 }
 
@@ -61,19 +62,19 @@ struct Item {
 impl Item {
     /// What the operator sees and writes on the card, e.g. "2350 - 1 of 4".
     fn label(&self) -> String {
-        format!("{} - {} of {}", self.file.number, self.pos, self.of)
+        format!("{} - {} of {}", self.file.tag(), self.pos, self.of)
     }
 }
 
-/// Number each file within its (series, number) group, in queue order.
+/// Number each file within its (series, name/number) group, in queue order.
 fn number_items(items: &mut [Item]) {
-    let mut totals: BTreeMap<(String, u32), usize> = BTreeMap::new();
+    let mut totals: BTreeMap<(String, String), usize> = BTreeMap::new();
     for it in items.iter() {
-        *totals.entry((it.file.series.clone(), it.file.number)).or_default() += 1;
+        *totals.entry((it.file.series.clone(), it.file.tag())).or_default() += 1;
     }
-    let mut seen: BTreeMap<(String, u32), usize> = BTreeMap::new();
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
     for it in items.iter_mut() {
-        let key = (it.file.series.clone(), it.file.number);
+        let key = (it.file.series.clone(), it.file.tag());
         let pos = seen.entry(key.clone()).or_default();
         *pos += 1;
         it.pos = *pos;
@@ -289,6 +290,20 @@ impl LoaderApp {
             && self.scan_rx.is_none()
         {
             self.series = None;
+        }
+        // Letters in the box → search by name; otherwise by file number(s).
+        if self.numbers_input.chars().any(|c| c.is_alphabetic()) {
+            self.search = catalog::search_text(
+                &self.files,
+                &self.numbers_input,
+                self.cfg.media,
+                self.kind,
+                self.series.as_deref(),
+                self.cfg.include_used,
+                self.cfg.include_copies,
+            );
+            self.selected = vec![true; self.search.matches.len()];
+            return;
         }
         match catalog::parse_numbers(&self.numbers_input) {
             Ok(nums) => {
@@ -713,7 +728,7 @@ impl LoaderApp {
             ui.label(RichText::new("2. What are you loading?").strong().size(16.0));
         });
         ui.horizontal(|ui| {
-            for k in [Kind::Letters, Kind::Envelopes] {
+            for k in [Kind::Letters, Kind::Envelopes, Kind::Other] {
                 let sel = self.kind == k;
                 let text = RichText::new(k.label().to_uppercase()).size(22.0).strong().color(if sel {
                     Color32::WHITE
@@ -724,7 +739,11 @@ impl LoaderApp {
                 if sel {
                     btn = btn.fill(kind_color(k));
                 }
-                if ui.add(btn).clicked() {
+                let r = ui.add(btn);
+                if k == Kind::Other {
+                    r.clone().on_hover_text("Chips that are neither letters nor envelopes: names, signatures, greetings…");
+                }
+                if r.clicked() {
                     self.kind = k;
                 }
             }
@@ -746,11 +765,11 @@ impl LoaderApp {
             });
             ui.end_row();
 
-            ui.label(RichText::new("4. File numbers").strong().size(16.0));
+            ui.label(RichText::new("4. Number or name").strong().size(16.0));
             ui.add(
                 egui::TextEdit::singleline(&mut self.numbers_input)
-                    .hint_text("e.g. 2345, 2347")
-                    .desired_width(260.0)
+                    .hint_text("e.g. 2345, 2347  or  Ashley Buck T1")
+                    .desired_width(420.0)
                     .font(egui::TextStyle::Heading),
             );
             ui.end_row();
@@ -770,7 +789,7 @@ impl LoaderApp {
             return;
         }
         if self.numbers_input.trim().is_empty() {
-            ui.label("Type one or more file numbers above to see the matching chip files.");
+            ui.label("Type file numbers (2345, 2347) or part of a file name (Ashley Buck T1) to see the matching chip files.");
             return;
         }
         if self.scan_rx.is_some() {
@@ -785,6 +804,18 @@ impl LoaderApp {
             ui.colored_label(
                 BAD_COLOR,
                 format!("⚠ {n} exists in more than one series ({}). Pick the series above.", series.join(", ")),
+            );
+        }
+        let by_name = self.numbers_input.chars().any(|c| c.is_alphabetic());
+        if by_name && self.search.matches.is_empty() && self.scan_rx.is_none() {
+            ui.colored_label(
+                WARN_COLOR,
+                format!(
+                    "⚠ No {} .{} files have \"{}\" in their name. Check the spelling, or try Letters / Envelopes / Other.",
+                    self.kind.label().to_lowercase(),
+                    self.cfg.media.ext(),
+                    self.numbers_input.trim()
+                ),
             );
         }
         if !self.search.missing.is_empty() {
@@ -847,7 +878,7 @@ impl LoaderApp {
                     let first_in_group = prev_group != Some(group);
                     prev_group = Some(group);
                     ui.checkbox(&mut self.selected[i], "");
-                    let num = RichText::new(f.number.to_string()).strong();
+                    let num = RichText::new(if f.named { "—".to_string() } else { f.number.to_string() }).strong();
                     ui.label(if first_in_group { num } else { num.weak() });
                     ui.label(&f.series);
                     ui.label(&f.description);
@@ -908,15 +939,20 @@ impl LoaderApp {
             ui.separator();
             let busy = matches!(run.step, Step::Working { .. } | Step::ChooseDrive);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let mut prev: Option<(String, u32)> = None;
+                let mut prev: Option<(String, String)> = None;
                 for (i, item) in run.items.iter().enumerate() {
-                    let key = (item.file.series.clone(), item.file.number);
+                    let key = (item.file.series.clone(), item.file.tag());
                     if prev.as_ref() != Some(&key) {
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(item.file.number.to_string()).size(20.0).strong());
-                            ui.label(RichText::new(format!("{} · {}", item.file.series, item.file.description)).weak());
-                        });
+                        if item.file.named {
+                            ui.label(RichText::new(item.file.tag()).size(18.0).strong());
+                            ui.label(RichText::new(&item.file.series).weak());
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(item.file.tag()).size(20.0).strong());
+                                ui.label(RichText::new(format!("{} · {}", item.file.series, item.file.description)).weak());
+                            });
+                        }
                         prev = Some(key);
                     }
                     let current = i == run.current && !matches!(run.step, Step::Finished);
@@ -1154,7 +1190,8 @@ impl LoaderApp {
                         ui.add_space(18.0);
 
                         // The file this card gets, big and unmistakable.
-                        ui.label(RichText::new(&label).size(56.0).strong().color(color));
+                        let hero = if label.chars().count() <= 16 { 56.0 } else if label.chars().count() <= 32 { 40.0 } else { 30.0 };
+                        ui.label(RichText::new(&label).size(hero).strong().color(color));
                         ui.label(
                             RichText::new(format!(
                                 "{} · {} · records {} · {}",
@@ -1629,6 +1666,7 @@ mod tests {
             size: 1,
             in_used_folder: false,
             is_copy,
+            named: false,
         };
         Item { file, status: Status::Pending, note: None, pos: 0, of: 0 }
     }

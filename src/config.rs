@@ -33,7 +33,13 @@ pub struct Config {
     pub card_drive: String,
     /// UI zoom.
     pub zoom: f32,
+    /// Which default folders have been added to `sources` (so new defaults reach old configs once).
+    pub defaults_version: u32,
 }
+
+const WHITE_GLOVE: &str = r"G:\Shared drives\Scribe Workspace\Scribe Master Folder\Mailing Files\White Glove Service";
+/// Bump when a new default source folder is added.
+const DEFAULTS_VERSION: u32 = 2;
 
 impl Default for Config {
     fn default() -> Self {
@@ -42,6 +48,7 @@ impl Default for Config {
             sources: vec![
                 SourceFolder { path: format!(r"{base}\Scribe Nurture"), enabled: true },
                 SourceFolder { path: format!(r"{base}\Scribe Bulk Nurture"), enabled: true },
+                SourceFolder { path: WHITE_GLOVE.into(), enabled: true },
             ],
             include_used: false,
             include_copies: false,
@@ -52,6 +59,7 @@ impl Default for Config {
             excluded_drives: String::new(),
             card_drive: String::new(),
             zoom: 1.2,
+            defaults_version: DEFAULTS_VERSION,
         }
     }
 }
@@ -75,10 +83,19 @@ impl Config {
         {
             let _ = std::fs::rename(&old_dir, &new_dir);
         }
-        std::fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let Some(mut cfg) = std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str::<Config>(&s).ok())
+        else {
+            return Config::default();
+        };
+        // Settings saved by an older version: add folders that became defaults since.
+        if cfg.defaults_version < 2 && !cfg.sources.iter().any(|s| s.path.eq_ignore_ascii_case(WHITE_GLOVE)) {
+            cfg.sources.push(SourceFolder { path: WHITE_GLOVE.into(), enabled: true });
+        }
+        if cfg.defaults_version < DEFAULTS_VERSION {
+            cfg.defaults_version = DEFAULTS_VERSION;
+            let _ = cfg.save();
+        }
+        cfg
     }
 
     pub fn save(&self) -> std::io::Result<()> {
