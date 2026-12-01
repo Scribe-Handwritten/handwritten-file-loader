@@ -61,8 +61,6 @@ pub struct LoadReport {
     pub written: PathBuf,
     pub bytes: u64,
     pub sha256: String,
-    pub ejected: bool,
-    pub eject_error: Option<String>,
 }
 
 /// Clear the card and copy `source` onto its root, then read it back to verify.
@@ -139,8 +137,6 @@ pub fn load_card(
         written: dest,
         bytes: data.len() as u64,
         sha256: hash.iter().map(|b| format!("{b:02x}")).collect(),
-        ejected: false,
-        eject_error: None,
     })
 }
 
@@ -164,74 +160,6 @@ pub fn queued_names_on_card(card_root: &Path, extensions: &[String], queue: &[&s
     out
 }
 
-/// Flush, dismount and eject the card. Falls back to Explorer's "Eject" if
-/// the card can't be locked.
-pub fn eject_card(letter: char) -> Result<(), String> {
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
-    const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
-    const IOCTL_STORAGE_MEDIA_REMOVAL: u32 = 0x002D_4804;
-    const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
-
-    let path: Vec<u16> = format!(r"\\.\{letter}:").encode_utf16().chain([0]).collect();
-    unsafe {
-        let h = CreateFileW(
-            path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
-            OPEN_EXISTING,
-            0,
-            null_mut(),
-        );
-        if h == INVALID_HANDLE_VALUE {
-            shell_eject(letter);
-            return Err(format!("Could not open {letter}: for eject; asked Windows to eject it instead."));
-        }
-        let mut ret = 0u32;
-        let mut ioctl = |code: u32, inb: *const c_void, inlen: u32| {
-            DeviceIoControl(h, code, inb, inlen, null_mut(), 0, &mut ret, null_mut()) != 0
-        };
-        let mut locked = false;
-        for _ in 0..20 {
-            if ioctl(FSCTL_LOCK_VOLUME, null(), 0) {
-                locked = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if !locked {
-            CloseHandle(h);
-            return Err(format!(
-                "Could not eject {letter}: – the card is in use (close any File Explorer window showing it). Remove it with \"Safely Remove\"."
-            ));
-        }
-        ioctl(FSCTL_DISMOUNT_VOLUME, null(), 0);
-        let allow: u8 = 0;
-        ioctl(IOCTL_STORAGE_MEDIA_REMOVAL, &allow as *const u8 as *const c_void, 1);
-        ioctl(IOCTL_STORAGE_EJECT_MEDIA, null(), 0);
-        CloseHandle(h);
-    }
-    Ok(())
-}
-
-/// Ask Windows Explorer to eject the drive (same as right-click → Eject).
-fn shell_eject(letter: char) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let script = format!(
-        "(New-Object -ComObject Shell.Application).Namespace(17).ParseName('{letter}:').InvokeVerb('Eject')"
-    );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-}
-
 /// Move a loaded source file into a "Used …" folder beside it.
 pub fn move_to_used(source: &Path, default_name: &str) -> Result<PathBuf, String> {
     let parent = source.parent().ok_or("No parent folder")?;
@@ -252,10 +180,22 @@ pub fn move_to_used(source: &Path, default_name: &str) -> Result<PathBuf, String
 }
 
 /// Append a line to the load log (CSV) in the app's settings folder.
+pub fn log_path() -> PathBuf {
+    crate::config::app_dir().join("load_log.csv")
+}
+
+/// Show the load log in File Explorer (selected), creating the folder if needed.
+pub fn open_log() {
+    let path = log_path();
+    let _ = fs::create_dir_all(crate::config::app_dir());
+    let arg = if path.exists() { format!("/select,{}", path.display()) } else { crate::config::app_dir().display().to_string() };
+    let _ = std::process::Command::new("explorer").arg(arg).spawn();
+}
+
 pub fn log_load(line: &[&str]) {
     let dir = crate::config::app_dir();
     let _ = fs::create_dir_all(&dir);
-    let path = dir.join("load_log.csv");
+    let path = log_path();
     let new = !path.exists();
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         if new {

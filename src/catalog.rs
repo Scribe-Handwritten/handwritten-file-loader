@@ -94,11 +94,6 @@ impl BinFile {
             None => "—".into(),
         }
     }
-
-    /// Short text an operator can write on the card.
-    pub fn card_label(&self) -> String {
-        format!("{} {} {} {}", self.series, self.number, self.description, self.range_label())
-    }
 }
 
 fn name_re() -> &'static Regex {

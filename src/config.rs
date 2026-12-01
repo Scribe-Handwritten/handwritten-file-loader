@@ -23,8 +23,6 @@ pub struct Config {
     pub media: Media,
     /// Start loading as soon as a card is detected (no button click).
     pub auto_load: bool,
-    /// Eject the card after it has been loaded and verified.
-    pub auto_eject: bool,
     /// After a successful load, move the source file into a "Used" folder next to it.
     pub move_to_used: bool,
     /// Name of the folder created when `move_to_used` is on and no "Used ..." folder exists yet.
@@ -49,7 +47,6 @@ impl Default for Config {
             include_copies: false,
             media: Media::SdCard,
             auto_load: false,
-            auto_eject: true,
             move_to_used: false,
             used_folder_name: "Used".into(),
             excluded_drives: String::new(),

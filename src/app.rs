@@ -15,7 +15,6 @@ const LETTERS_COLOR: Color32 = Color32::from_rgb(40, 110, 210);
 const ENVELOPES_COLOR: Color32 = Color32::from_rgb(215, 120, 20);
 const OK_COLOR: Color32 = Color32::from_rgb(30, 150, 60);
 const BAD_COLOR: Color32 = Color32::from_rgb(210, 40, 40);
-const EJECTED: &str = "Card ejected.";
 const WARN_COLOR: Color32 = Color32::from_rgb(200, 140, 0);
 const MEDIA_COLOR: Color32 = Color32::from_rgb(90, 70, 160);
 
@@ -54,6 +53,32 @@ struct Item {
     file: BinFile,
     status: Status,
     note: Option<String>,
+    /// Position among this batch's files with the same series and number ("1 of 4").
+    pos: usize,
+    of: usize,
+}
+
+impl Item {
+    /// What the operator sees and writes on the card, e.g. "2350 - 1 of 4".
+    fn label(&self) -> String {
+        format!("{} - {} of {}", self.file.number, self.pos, self.of)
+    }
+}
+
+/// Number each file within its (series, number) group, in queue order.
+fn number_items(items: &mut [Item]) {
+    let mut totals: BTreeMap<(String, u32), usize> = BTreeMap::new();
+    for it in items.iter() {
+        *totals.entry((it.file.series.clone(), it.file.number)).or_default() += 1;
+    }
+    let mut seen: BTreeMap<(String, u32), usize> = BTreeMap::new();
+    for it in items.iter_mut() {
+        let key = (it.file.series.clone(), it.file.number);
+        let pos = seen.entry(key.clone()).or_default();
+        *pos += 1;
+        it.pos = *pos;
+        it.of = totals[&key];
+    }
 }
 
 enum Step {
@@ -64,7 +89,7 @@ enum Step {
     Ready { card: Card, clear: Vec<String>, keep: Vec<String>, conflicts: Vec<(String, usize)> },
     Working { card: Card, rx: Receiver<Progress>, msg: String },
     /// `written`: the file we just put on the card (None if the card was skipped).
-    WaitRemove { card: Card, written: Option<PathBuf>, eject_msg: Option<String> },
+    WaitRemove { card: Card, written: Option<PathBuf> },
     Failed { card: Option<Card>, err: String },
     Finished,
 }
@@ -78,16 +103,33 @@ struct Run {
     /// Drive letter chosen for this batch; every card goes through it.
     drive: Option<char>,
     confirm_cancel: bool,
+    /// Label of the card that was just loaded and pulled, shown on the next insert screen.
+    last_done: Option<String>,
 }
 
 impl Run {
     fn next_pending(&self) -> Option<usize> {
         (self.current + 1..self.items.len())
             .chain(0..=self.current)
-            .find(|&i| matches!(self.items[i].status, Status::Pending | Status::Failed(_)))
+            .find(|&i| matches!(self.items[i].status, Status::Pending))
     }
     fn count_done(&self) -> usize {
         self.items.iter().filter(|i| matches!(i.status, Status::Done { .. })).count()
+    }
+    /// Files that failed or were skipped.
+    fn problems(&self) -> Vec<usize> {
+        (0..self.items.len()).filter(|&i| matches!(self.items[i].status, Status::Failed(_) | Status::Skipped)).collect()
+    }
+    /// Make `i` the next file to load (from a Retry button).
+    fn retry(&mut self, i: usize) {
+        if matches!(self.step, Step::Working { .. } | Step::ChooseDrive) || i >= self.items.len() {
+            return;
+        }
+        self.items[i].status = Status::Pending;
+        self.current = i;
+        self.last_done = None;
+        self.confirm_cancel = false;
+        self.step = Step::WaitInsert { note: None };
     }
 }
 
@@ -98,7 +140,9 @@ enum Action {
     Skip,
     CancelRun,
     CloseRun,
-    Eject,
+    RetryItem(usize),
+    RetryAllProblems,
+    OpenLog,
     UseDrive(char),
 }
 
@@ -417,7 +461,6 @@ impl LoaderApp {
         ctx.request_repaint_after(Duration::from_millis(500));
 
         let auto_load = self.cfg.auto_load;
-        let auto_eject = self.cfg.auto_eject;
         let Some(run) = self.run.as_mut() else { return };
         let exts = vec![run.media.ext().to_string()];
         // Once a drive is chosen, cards in any other drive are ignored.
@@ -450,7 +493,7 @@ impl LoaderApp {
                             let ok = conflicts.is_empty();
                             run.step = Step::Ready { card: card.clone(), clear, keep, conflicts };
                             if auto_load && ok {
-                                start_load(run, &exts, auto_eject, ctx);
+                                start_load(run, &exts, ctx);
                             }
                         }
                         Err(e) => *note = Some(e),
@@ -499,12 +542,7 @@ impl LoaderApp {
                                     Err(e) => format!("Could not move source to Used folder: {e}"),
                                 });
                             }
-                            let eject_msg = if report.ejected {
-                                Some(report.eject_error.clone().unwrap_or_else(|| EJECTED.into()))
-                            } else {
-                                None
-                            };
-                            run.step = Step::WaitRemove { card, written: Some(report.written.clone()), eject_msg };
+                            run.step = Step::WaitRemove { card, written: Some(report.written.clone()) };
                             break;
                         }
                         Progress::Failed(err) => {
@@ -534,6 +572,8 @@ impl LoaderApp {
                     Some(c) => c.serial != card.serial || written.as_ref().is_some_and(|w| !w.exists()),
                 };
                 if swapped {
+                    let it = &run.items[run.current];
+                    run.last_done = matches!(it.status, Status::Done { .. }).then(|| it.label());
                     advance(run);
                 }
             }
@@ -544,14 +584,15 @@ impl LoaderApp {
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::StartRun => {
-                let items: Vec<Item> = self
+                let mut items: Vec<Item> = self
                     .search
                     .matches
                     .iter()
                     .zip(&self.selected)
                     .filter(|(_, s)| **s)
-                    .map(|(f, _)| Item { file: f.clone(), status: Status::Pending, note: None })
+                    .map(|(f, _)| Item { file: f.clone(), status: Status::Pending, note: None, pos: 0, of: 0 })
                     .collect();
+                number_items(&mut items);
                 if items.is_empty() {
                     return;
                 }
@@ -563,13 +604,13 @@ impl LoaderApp {
                     step: Step::ChooseDrive,
                     drive: None,
                     confirm_cancel: false,
+                    last_done: None,
                 });
             }
             Action::LoadNow => {
-                let auto_eject = self.cfg.auto_eject;
                 if let Some(run) = self.run.as_mut() {
                     let exts = vec![run.media.ext().to_string()];
-                    start_load(run, &exts, auto_eject, ctx);
+                    start_load(run, &exts, ctx);
                 }
             }
             Action::Retry => {
@@ -580,17 +621,44 @@ impl LoaderApp {
             }
             Action::Skip => {
                 if let Some(run) = self.run.as_mut() {
-                    run.items[run.current].status = Status::Skipped;
+                    let item = &mut run.items[run.current];
+                    if !matches!(item.status, Status::Failed(_)) {
+                        item.status = Status::Skipped;
+                        transfer::log_load(&[
+                            &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                            "SKIPPED",
+                            &item.file.path.display().to_string(),
+                            "",
+                            "",
+                            "skipped by operator",
+                        ]);
+                    }
                     let card = match &run.step {
                         Step::Ready { card, .. } | Step::Failed { card: Some(card), .. } => Some(card.clone()),
                         _ => None,
                     };
                     match card {
-                        Some(card) => run.step = Step::WaitRemove { card, written: None, eject_msg: None },
+                        Some(card) => run.step = Step::WaitRemove { card, written: None },
                         None => advance(run),
                     }
                 }
             }
+            Action::RetryItem(i) => {
+                if let Some(run) = self.run.as_mut() {
+                    run.retry(i);
+                }
+            }
+            Action::RetryAllProblems => {
+                if let Some(run) = self.run.as_mut()
+                    && let Some(&first) = run.problems().first()
+                {
+                    for i in run.problems() {
+                        run.items[i].status = Status::Pending;
+                    }
+                    run.retry(first);
+                }
+            }
+            Action::OpenLog => transfer::open_log(),
             Action::UseDrive(letter) => {
                 if let Some(run) = self.run.as_mut() {
                     run.drive = Some(letter);
@@ -598,16 +666,6 @@ impl LoaderApp {
                 }
                 self.cfg.card_drive = letter.to_string();
                 let _ = self.cfg.save();
-            }
-            Action::Eject => {
-                if let Some(run) = self.run.as_mut()
-                    && let Step::WaitRemove { card, eject_msg, .. } = &mut run.step
-                {
-                    *eject_msg = Some(match transfer::eject_card(card.letter) {
-                        Ok(()) => EJECTED.into(),
-                        Err(e) => e,
-                    });
-                }
             }
             Action::CancelRun | Action::CloseRun => {
                 if let Some(run) = &self.run {
@@ -826,54 +884,100 @@ impl LoaderApp {
         let n = run.items.len();
         let noun = run.media.noun();
         let unit = run.media.unit();
-        let unit_c = cap(unit);
+        let done_count = run.count_done();
 
-        egui::Panel::left("queue").resizable(true).min_size(260.0).show(ui, |ui| {
-            ui.add_space(6.0);
+        // ---------------------------------------------------------------- queue (left)
+        egui::Panel::left("queue").resizable(true).min_size(250.0).default_size(280.0).show(ui, |ui| {
+            ui.add_space(10.0);
             ui.label(
-                RichText::new(format!("Batch: {} {} → {}s", n, run.kind.label().to_uppercase(), noun.to_uppercase()))
+                RichText::new(format!("{}  →  {}s", run.kind.label().to_uppercase(), cap(noun)))
+                    .size(18.0)
                     .strong()
                     .color(color),
             );
-            ui.label(format!("{} of {n} done", run.count_done()));
+            ui.add_space(6.0);
+            let problem_count = run.problems().len();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{done_count} of {n} loaded")).size(16.0).strong());
+                if problem_count > 0 {
+                    ui.label(RichText::new(format!("·  {problem_count} not loaded")).size(16.0).strong().color(BAD_COLOR));
+                }
+            });
+            ui.add(egui::ProgressBar::new(done_count as f32 / n.max(1) as f32).fill(OK_COLOR).desired_height(10.0));
+            ui.add_space(8.0);
             ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            let busy = matches!(run.step, Step::Working { .. } | Step::ChooseDrive);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let mut prev: Option<(String, u32)> = None;
                 for (i, item) in run.items.iter().enumerate() {
+                    let key = (item.file.series.clone(), item.file.number);
+                    if prev.as_ref() != Some(&key) {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(item.file.number.to_string()).size(20.0).strong());
+                            ui.label(RichText::new(format!("{} · {}", item.file.series, item.file.description)).weak());
+                        });
+                        prev = Some(key);
+                    }
+                    let current = i == run.current && !matches!(run.step, Step::Finished);
                     let (icon, c) = match &item.status {
-                        Status::Pending => ("○", ui.visuals().text_color()),
+                        Status::Pending if current => ("→", color),
+                        Status::Pending => ("○", ui.visuals().weak_text_color()),
                         Status::Done { .. } => ("✔", OK_COLOR),
                         Status::Failed(_) => ("✖", BAD_COLOR),
-                        Status::Skipped => ("⤼", Color32::GRAY),
+                        Status::Skipped => ("⤼", WARN_COLOR),
                     };
-                    let mut text = RichText::new(format!("{icon} {unit_c} {}: {}", i + 1, item.file.file_name)).color(c);
-                    if i == run.current && !matches!(run.step, Step::Finished) {
-                        text = text.strong().background_color(color.gamma_multiply(0.25));
-                    }
-                    let r = ui.label(text);
-                    match &item.status {
-                        Status::Done { card } => {
-                            r.on_hover_text(format!("Loaded onto {card}"));
+                    let fill = if current { color.gamma_multiply(0.18) } else { Color32::TRANSPARENT };
+                    let r = egui::Frame::new().fill(fill).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon).size(16.0).color(c));
+                            let t = RichText::new(format!("{} of {}", item.pos, item.of)).size(16.0);
+                            ui.label(if current { t.strong().color(color) } else { t });
+                            ui.label(RichText::new(format!("records {}", item.file.range_label())).weak());
+                            let can_retry = matches!(item.status, Status::Failed(_) | Status::Skipped)
+                                && !busy
+                                && !(current && matches!(run.step, Step::Failed { .. }));
+                            if can_retry {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("↻ Retry").on_hover_text("Load this file next").clicked() {
+                                        actions.push(Action::RetryItem(i));
+                                    }
+                                });
+                            }
+                        });
+                        match &item.status {
+                            Status::Failed(e) => {
+                                ui.label(RichText::new(short_error(e)).small().color(BAD_COLOR));
+                            }
+                            Status::Skipped => {
+                                ui.label(RichText::new("Skipped").small().color(WARN_COLOR));
+                            }
+                            _ => {}
                         }
-                        Status::Failed(e) => {
-                            r.on_hover_text(e);
-                        }
-                        _ => {}
-                    }
+                    });
+                    let hover = match &item.status {
+                        Status::Done { card } => format!("{}\nLoaded onto {card}", item.file.file_name),
+                        Status::Failed(e) => format!("{}\n{e}", item.file.file_name),
+                        _ => item.file.file_name.clone(),
+                    };
+                    r.response.on_hover_text(hover);
                     if let Some(note) = &item.note {
-                        ui.label(RichText::new(format!("    {note}")).small().weak());
+                        ui.label(RichText::new(format!("      {note}")).small().weak());
                     }
                 }
             });
         });
 
+        // ---------------------------------------------------------------- main area
         egui::CentralPanel::default().show(ui, |ui| {
             // Banner so letters and envelopes can't be confused.
-            egui::Frame::new().fill(color).inner_margin(10.0).corner_radius(6.0).show(ui, |ui| {
+            egui::Frame::new().fill(color).inner_margin(egui::Margin::symmetric(14, 8)).corner_radius(6.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("LOADING {} ONTO {}S", run.kind.label().to_uppercase(), noun.to_uppercase()))
-                            .size(26.0)
+                            .size(20.0)
                             .strong()
                             .color(Color32::WHITE),
                     );
@@ -889,32 +993,34 @@ impl LoaderApp {
                             if ui.add_enabled(!busy, egui::Button::new("Yes, stop batch")).clicked() {
                                 actions.push(Action::CancelRun);
                             }
+                            ui.label(RichText::new("Stop this batch?").color(Color32::WHITE));
                         } else if ui.add_enabled(!busy, egui::Button::new("Stop batch")).clicked() {
                             run.confirm_cancel = true;
                         }
                     });
                 });
             });
-            ui.add_space(14.0);
+            ui.add_space(18.0);
 
             let item = &run.items[run.current];
-            let card_no = run.current + 1;
-            let big = |s: String| RichText::new(s).size(28.0).strong();
+            let label = item.label();
+            let next_label = run.next_pending().filter(|&i| i != run.current).map(|i| run.items[i].label());
 
             match &run.step {
                 Step::ChooseDrive => {
-                    ui.label(big(format!("Which drive is the {noun} in?")));
+                    ui.label(RichText::new(format!("Which drive is the {noun} in?")).size(28.0).strong());
                     ui.label(
                         RichText::new(format!(
-                            "Insert the first {noun}, then click its drive. Every {unit} in this batch will use that drive letter."
+                            "Insert the first {noun}, then click its drive. Every {unit} in this batch will use that drive letter.",
                         ))
-                        .size(16.0),
+                        .size(16.0)
+                        .weak(),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(14.0);
                     if all_cards.is_empty() {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(RichText::new(format!("Waiting for a {noun}…")).size(18.0));
+                            ui.label(RichText::new(format!("Waiting for {}…", a_noun(noun))).size(18.0));
                         });
                     }
                     for c in &all_cards {
@@ -950,191 +1056,235 @@ impl LoaderApp {
                                     } else {
                                         format!("Has: {}", names.join(", "))
                                     })
-                                        .weak(),
+                                    .weak(),
                                 );
                             });
                         });
                         ui.add_space(8.0);
                     }
                 }
-                Step::WaitInsert { note } => {
-                    ui.label(big(format!("{unit_c} {card_no} of {n}: insert a {noun}")));
-                    ui.add_space(6.0);
-                    file_box(ui, &item.file, color);
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("Waiting for a {noun}…"));
+
+                Step::Finished => {
+                    let problems = run.problems();
+                    let all = problems.is_empty() && done_count == n;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(if all { "✔ Batch complete" } else { "Batch finished with problems" })
+                                .size(40.0)
+                                .strong()
+                                .color(if all { OK_COLOR } else { BAD_COLOR }),
+                        );
+                        ui.label(RichText::new(format!("{done_count} of {n} {unit}s loaded")).size(20.0));
+                        ui.add_space(14.0);
+                        if !problems.is_empty() {
+                            let lines: Vec<String> = problems
+                                .iter()
+                                .map(|&i| {
+                                    let it = &run.items[i];
+                                    match &it.status {
+                                        Status::Failed(e) => format!("✖ {}: {}", it.label(), short_error(e)),
+                                        _ => format!("⤼ {}: skipped", it.label()),
+                                    }
+                                })
+                                .collect();
+                            alert(
+                                ui,
+                                BAD_COLOR,
+                                &format!(
+                                    "{} chip file{} NOT loaded\n{}",
+                                    problems.len(),
+                                    if problems.len() == 1 { "" } else { "s" },
+                                    lines.join("\n")
+                                ),
+                            );
+                            ui.add_space(12.0);
+                            if big_button(ui, &format!("↻ Retry {} not loaded", problems.len()), color, 360.0).clicked() {
+                                actions.push(Action::RetryAllProblems);
+                            }
+                            ui.add_space(14.0);
+                        }
+                        egui::Grid::new("summary").spacing([24.0, 6.0]).show(ui, |ui| {
+                            for (i, it) in run.items.iter().enumerate() {
+                                let (txt, c) = match &it.status {
+                                    Status::Done { .. } => ("✔ loaded", OK_COLOR),
+                                    Status::Skipped => ("⤼ skipped", WARN_COLOR),
+                                    Status::Failed(_) => ("✖ failed", BAD_COLOR),
+                                    Status::Pending => ("not loaded", WARN_COLOR),
+                                };
+                                ui.label(RichText::new(it.label()).size(17.0).strong());
+                                ui.label(RichText::new(format!("records {}", it.file.range_label())).weak());
+                                let r = ui.colored_label(c, txt);
+                                if let Status::Failed(e) = &it.status {
+                                    r.on_hover_text(e);
+                                }
+                                if matches!(it.status, Status::Done { .. }) {
+                                    ui.label("");
+                                } else if ui.small_button("↻ Retry").clicked() {
+                                    actions.push(Action::RetryItem(i));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(20.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space((ui.available_width() - 520.0).max(0.0) / 2.0);
+                            if ui
+                                .add(egui::Button::new(RichText::new("Start a new batch").size(22.0).strong()).min_size(egui::vec2(300.0, 56.0)))
+                                .clicked()
+                            {
+                                actions.push(Action::CloseRun);
+                            }
+                            if ui.add(egui::Button::new(RichText::new("Open load log").size(18.0)).min_size(egui::vec2(180.0, 56.0))).clicked() {
+                                actions.push(Action::OpenLog);
+                            }
+                        });
                     });
-                    if let Some(note) = note {
-                        ui.colored_label(BAD_COLOR, RichText::new(note).size(18.0));
-                    }
-                    ui.add_space(20.0);
-                    if ui.button("Skip this file").clicked() {
-                        actions.push(Action::Skip);
-                    }
                 }
-                Step::Ready { card, clear, keep, conflicts } => {
-                    ui.label(big(format!("{unit_c} {card_no} of {n}: {noun} detected")));
-                    ui.label(RichText::new(card.describe()).size(16.0));
-                    ui.add_space(6.0);
-                    file_box(ui, &item.file, color);
-                    ui.add_space(8.0);
-                    if clear.is_empty() {
-                        ui.label(format!("Nothing to remove — the {unit} has no old .{} files.", run.media.ext()));
-                    } else {
+
+                step => {
+                    // 1 Insert → 2 Load → 3 Remove
+                    let stage = match step {
+                        Step::WaitInsert { .. } => 0,
+                        Step::Ready { .. } | Step::Working { .. } | Step::Failed { .. } => 1,
+                        _ => 2,
+                    };
+                    ui.vertical_centered(|ui| {
+                        step_strip(ui, stage, noun, color);
+                        ui.add_space(18.0);
+
+                        // The file this card gets, big and unmistakable.
+                        ui.label(RichText::new(&label).size(56.0).strong().color(color));
                         ui.label(
                             RichText::new(format!(
-                                "Will DELETE from the {unit} after the new file is copied and verified ({}):",
-                                clear.len()
+                                "{} · {} · records {} · {}",
+                                item.file.series,
+                                item.file.description,
+                                item.file.range_label(),
+                                kb(item.file.size)
                             ))
-                            .strong(),
+                            .size(17.0),
                         );
-                        for c in clear.iter().take(12) {
-                            ui.label(format!("   • {c}"));
-                        }
-                        if clear.len() > 12 {
-                            ui.label(format!("   … and {} more", clear.len() - 12));
-                        }
-                    }
-                    if !keep.is_empty() {
-                        ui.label(RichText::new(format!("Will keep: {}", keep.join(", "))).weak());
-                    }
-                    ui.add_space(12.0);
-                    if !conflicts.is_empty() {
-                        egui::Frame::new().fill(BAD_COLOR).inner_margin(12.0).corner_radius(6.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(format!("✖ WRONG {} – it already has a file from this batch:", unit.to_uppercase()))
-                                    .size(20.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                            for (name, idx) in conflicts {
-                                let state = match run.items[*idx].status {
-                                    Status::Done { .. } => "already loaded",
-                                    _ => "still to load",
-                                };
-                                ui.label(
-                                    RichText::new(format!("   • {name}  ({unit} {}, {state})", idx + 1))
-                                        .size(17.0)
-                                        .color(Color32::WHITE),
-                                );
+                        ui.label(RichText::new(&item.file.file_name).weak());
+                        ui.add_space(22.0);
+
+                        match step {
+                            Step::WaitInsert { note } => {
+                                if let Some(prev) = &run.last_done {
+                                    ui.label(
+                                        RichText::new(format!("✔ {prev} is done. Make sure it's labeled."))
+                                            .size(18.0)
+                                            .color(OK_COLOR),
+                                    );
+                                    ui.add_space(10.0);
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.add_space((ui.available_width() - 380.0).max(0.0) / 2.0);
+                                    ui.add(egui::Spinner::new().size(24.0));
+                                    let drive = run.drive.map(|d| format!(" into {d}:")).unwrap_or_default();
+                                    ui.label(RichText::new(format!("Insert {}{drive}", a_noun(noun))).size(24.0).strong());
+                                });
+                                if let Some(note) = note {
+                                    ui.add_space(10.0);
+                                    alert(ui, BAD_COLOR, note);
+                                }
                             }
-                            ui.label(
-                                RichText::new(format!("Remove this {unit} and insert a different one."))
-                                    .size(18.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                        });
-                    } else {
-                        let btn = egui::Button::new(
-                            RichText::new(format!("Load {unit} {card_no}")).size(24.0).strong().color(Color32::WHITE),
-                        )
-                        .fill(OK_COLOR)
-                        .min_size(egui::vec2(300.0, 56.0));
-                        if ui.add(btn).clicked() {
-                            actions.push(Action::LoadNow);
+                            Step::Ready { card, clear, keep, conflicts } => {
+                                if conflicts.is_empty() {
+                                    let btn = big_button(ui, &format!("Load  {label}"), OK_COLOR, 460.0);
+                                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if btn.clicked() || enter {
+                                        actions.push(Action::LoadNow);
+                                    }
+                                    ui.label(RichText::new("or press Enter").weak());
+                                    ui.add_space(14.0);
+                                    let replaced = if clear.is_empty() {
+                                        format!("{}: has no old .{} file", card.letter, run.media.ext())
+                                    } else {
+                                        format!("{}: old file removed after the copy is verified: {}", card.letter, clear.join(", "))
+                                    };
+                                    ui.label(RichText::new(replaced).weak());
+                                    if !keep.is_empty() {
+                                        ui.label(RichText::new(format!("Kept: {}", keep.join(", "))).weak());
+                                    }
+                                } else {
+                                    let lines: Vec<String> = conflicts
+                                        .iter()
+                                        .map(|(_, idx)| {
+                                            let state = match run.items[*idx].status {
+                                                Status::Done { .. } => "already loaded",
+                                                _ => "still to load",
+                                            };
+                                            format!("This {unit} already has {} ({state}).", run.items[*idx].label())
+                                        })
+                                        .collect();
+                                    alert(
+                                        ui,
+                                        BAD_COLOR,
+                                        &format!("✖ WRONG {}\n{}\nRemove it and insert a different one.", unit.to_uppercase(), lines.join("\n")),
+                                    );
+                                }
+                            }
+                            Step::Working { msg, .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.add_space((ui.available_width() - 300.0).max(0.0) / 2.0);
+                                    ui.add(egui::Spinner::new().size(24.0));
+                                    ui.label(RichText::new(msg).size(22.0).strong());
+                                });
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(format!("Don't remove the {noun}.")).size(18.0).color(BAD_COLOR).strong());
+                            }
+                            Step::Failed { err, .. } => {
+                                alert(ui, BAD_COLOR, &format!("✖ {label} failed\n{err}"));
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("The card's old file is only removed after a verified copy. This error is saved in the load log.")
+                                        .weak(),
+                                );
+                                ui.add_space(12.0);
+                                if big_button(ui, "Try again", color, 300.0).clicked() {
+                                    actions.push(Action::Retry);
+                                }
+                            }
+                            Step::WaitRemove { card, .. } => {
+                                let ok = matches!(item.status, Status::Done { .. });
+                                if ok {
+                                    alert(
+                                        ui,
+                                        OK_COLOR,
+                                        &format!("✔ {label} loaded and verified\nWrite on the {unit}:  {label}\nSafe to pull it out now. No need to eject."),
+                                    );
+                                } else {
+                                    alert(ui, WARN_COLOR, &format!("⤼ {label} skipped"));
+                                }
+                                ui.add_space(18.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space((ui.available_width() - 420.0).max(0.0) / 2.0);
+                                    ui.add(egui::Spinner::new().size(24.0));
+                                    ui.label(RichText::new(format!("Pull the {noun} out of {}:", card.letter)).size(24.0).strong());
+                                });
+                                ui.add_space(6.0);
+                                match &next_label {
+                                    Some(next) => {
+                                        ui.label(RichText::new("then insert the next one for").size(17.0));
+                                        ui.label(RichText::new(next).size(30.0).strong().color(color));
+                                    }
+                                    None => {
+                                        ui.label(RichText::new("That was the last one. Remove it to finish.").size(17.0));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                    }
-                    ui.add_space(16.0);
-                    if ui.button("Skip this file").clicked() {
-                        actions.push(Action::Skip);
-                    }
-                }
-                Step::Working { msg, .. } => {
-                    ui.label(big(format!("{unit_c} {card_no} of {n}: loading…")));
-                    ui.label(RichText::new(format!("Do not remove the {noun}.")).size(18.0).color(BAD_COLOR).strong());
-                    ui.add_space(6.0);
-                    file_box(ui, &item.file, color);
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(msg);
+
+                        // Secondary action, out of the way.
+                        if matches!(step, Step::WaitInsert { .. } | Step::Ready { .. } | Step::Failed { .. }) {
+                            ui.add_space(28.0);
+                            if ui.button(RichText::new(format!("Skip {label}")).size(15.0)).clicked() {
+                                actions.push(Action::Skip);
+                            }
+                        }
                     });
-                }
-                Step::WaitRemove { card, eject_msg, .. } => {
-                    let done = matches!(item.status, Status::Done { .. });
-                    if done {
-                        ui.label(big(format!("✔ {unit_c} {card_no} of {n} loaded and verified")).color(OK_COLOR));
-                        ui.add_space(6.0);
-                        file_box(ui, &item.file, color);
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(format!("Label this {unit}:")).strong());
-                        ui.label(RichText::new(item.file.card_label()).size(22.0).monospace());
-                    } else {
-                        ui.label(big(format!("{unit_c} {card_no} of {n} skipped")));
-                    }
-                    ui.add_space(10.0);
-                    let ejected = eject_msg.as_deref() == Some(EJECTED);
-                    match eject_msg {
-                        Some(_) if ejected => {
-                            ui.label(RichText::new(format!("⏏ {} ejected – safe to remove.", cap(noun))).size(18.0).color(OK_COLOR));
-                        }
-                        Some(m) => {
-                            ui.colored_label(BAD_COLOR, RichText::new(m).size(16.0));
-                        }
-                        None => {}
-                    }
-                    if !ejected && ui.button(RichText::new(format!("⏏ Eject {unit}")).size(18.0)).clicked() {
-                        actions.push(Action::Eject);
-                    }
-                    ui.add_space(10.0);
-                    let next = match run.next_pending() {
-                        Some(i) => format!(", then insert a new {noun} for: {}", run.items[i].file.file_name),
-                        None => " to finish".into(),
-                    };
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(format!("Remove the {noun} from {}:{next}", card.letter)).size(20.0).strong());
-                    });
-                }
-                Step::Failed { err, .. } => {
-                    ui.label(big(format!("✖ {unit_c} {card_no} of {n} FAILED")).color(BAD_COLOR));
-                    ui.add_space(6.0);
-                    file_box(ui, &item.file, color);
-                    ui.add_space(8.0);
-                    ui.colored_label(BAD_COLOR, RichText::new(err).size(16.0));
-                    ui.label(format!("Retry with this {unit} or another one. The old file is only removed after a verified copy."));
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new("Retry").size(20.0)).min_size(egui::vec2(140.0, 44.0))).clicked() {
-                            actions.push(Action::Retry);
-                        }
-                        if ui.add(egui::Button::new(RichText::new("Skip this file").size(20.0)).min_size(egui::vec2(180.0, 44.0))).clicked() {
-                            actions.push(Action::Skip);
-                        }
-                    });
-                }
-                Step::Finished => {
-                    let done = run.count_done();
-                    let all = done == n;
-                    ui.label(
-                        big(format!("Batch finished: {done} of {n} {unit}s loaded"))
-                            .color(if all { OK_COLOR } else { WARN_COLOR }),
-                    );
-                    ui.add_space(8.0);
-                    for (i, it) in run.items.iter().enumerate() {
-                        let (txt, c) = match &it.status {
-                            Status::Done { .. } => ("loaded", OK_COLOR),
-                            Status::Skipped => ("SKIPPED", WARN_COLOR),
-                            Status::Failed(_) => ("FAILED", BAD_COLOR),
-                            Status::Pending => ("not loaded", WARN_COLOR),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{unit_c} {}:", i + 1));
-                            ui.label(&it.file.file_name);
-                            ui.colored_label(c, txt);
-                        });
-                    }
-                    ui.add_space(14.0);
-                    if ui
-                        .add(egui::Button::new(RichText::new("Start a new batch").size(20.0)).min_size(egui::vec2(240.0, 46.0)))
-                        .clicked()
-                    {
-                        actions.push(Action::CloseRun);
-                    }
                 }
             }
         });
@@ -1200,7 +1350,6 @@ impl LoaderApp {
                     ui.add(egui::TextEdit::singleline(&mut draft.excluded_drives).hint_text("e.g. E F").desired_width(100.0));
                 });
                 ui.checkbox(&mut draft.auto_load, "Load automatically as soon as a card or drive is inserted (no button click)");
-                ui.checkbox(&mut draft.auto_eject, "Eject the card or drive after it is loaded");
 
                 ui.separator();
                 ui.label(RichText::new("After loading").strong());
@@ -1236,11 +1385,16 @@ impl LoaderApp {
                     ui.label("Text size:");
                     ui.add(egui::Slider::new(&mut draft.zoom, 0.8..=2.0).step_by(0.1));
                 });
-                ui.label(
-                    RichText::new(format!("Settings and load_log.csv are kept in {}", crate::config::app_dir().display()))
-                        .weak()
-                        .small(),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Settings and load_log.csv are kept in {}", crate::config::app_dir().display()))
+                            .weak()
+                            .small(),
+                    );
+                    if ui.small_button("Open load log").clicked() {
+                        transfer::open_log();
+                    }
+                });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("Save").strong()).clicked() {
@@ -1273,12 +1427,11 @@ impl LoaderApp {
     }
 }
 
-fn start_load(run: &mut Run, exts: &[String], auto_eject: bool, ctx: &egui::Context) {
+fn start_load(run: &mut Run, exts: &[String], ctx: &egui::Context) {
     let Step::Ready { card, .. } = &run.step else { return };
     let card = card.clone();
     let src = run.items[run.current].file.path.clone();
     let root = PathBuf::from(card.root());
-    let letter = card.letter;
     let exts = exts.to_vec();
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
@@ -1289,14 +1442,7 @@ fn start_load(run: &mut Run, exts: &[String], auto_eject: bool, ctx: &egui::Cont
         };
         let result = transfer::load_card(&src, &root, &exts, &report);
         report(match result {
-            Ok(mut r) => {
-                if auto_eject {
-                    report(Progress::Step("Ejecting…".into()));
-                    r.ejected = true;
-                    r.eject_error = transfer::eject_card(letter).err();
-                }
-                Progress::Done(r)
-            }
+            Ok(r) => Progress::Done(r),
             Err(e) => Progress::Failed(e),
         });
     });
@@ -1314,25 +1460,70 @@ fn advance(run: &mut Run) {
     }
 }
 
-fn file_box(ui: &mut egui::Ui, f: &BinFile, color: Color32) {
+/// First line of an error, shortened for the queue list.
+fn short_error(e: &str) -> String {
+    let first = e.lines().next().unwrap_or(e);
+    if first.chars().count() > 90 { format!("{}…", first.chars().take(90).collect::<String>()) } else { first.to_string() }
+}
+
+/// "an SD card" / "a USB drive".
+fn a_noun(noun: &str) -> String {
+    let article = if noun.starts_with(['S', 'A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+    format!("{article} {noun}")
+}
+
+/// A large, full-colour primary button.
+fn big_button(ui: &mut egui::Ui, text: &str, fill: Color32, width: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(28.0).strong().color(Color32::WHITE))
+            .fill(fill)
+            .corner_radius(8.0)
+            .min_size(egui::vec2(width, 72.0)),
+    )
+}
+
+/// A coloured message box; the first line is the headline.
+fn alert(ui: &mut egui::Ui, color: Color32, text: &str) {
+    let mut lines = text.lines();
     egui::Frame::new()
+        .fill(color.gamma_multiply(0.15))
         .stroke(egui::Stroke::new(2.0, color))
-        .inner_margin(10.0)
-        .corner_radius(6.0)
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(20, 12))
         .show(ui, |ui| {
-            ui.label(RichText::new(&f.file_name).size(20.0).strong());
-            ui.label(
-                RichText::new(format!(
-                    "{} {} · {} · records {} · {}",
-                    f.series,
-                    f.number,
-                    f.description,
-                    f.range_label(),
-                    kb(f.size)
-                ))
-                .weak(),
-            );
+            ui.set_max_width(640.0);
+            if let Some(first) = lines.next() {
+                ui.label(RichText::new(first).size(22.0).strong().color(color));
+            }
+            for l in lines {
+                ui.label(RichText::new(l).size(17.0));
+            }
         });
+}
+
+/// "1 Insert → 2 Load → 3 Remove" with the current stage highlighted.
+fn step_strip(ui: &mut egui::Ui, active: usize, noun: &str, color: Color32) {
+    let steps = [format!("Insert {noun}"), "Load".to_string(), format!("Remove {noun}")];
+    let width = 3.0 * 190.0;
+    ui.horizontal(|ui| {
+        ui.add_space((ui.available_width() - width).max(0.0) / 2.0);
+        for (i, s) in steps.iter().enumerate() {
+            let (fg, bg) = if i == active {
+                (Color32::WHITE, color)
+            } else if i < active {
+                (OK_COLOR, Color32::TRANSPARENT)
+            } else {
+                (ui.visuals().weak_text_color(), Color32::TRANSPARENT)
+            };
+            let mark = if i < active { "✔".to_string() } else { (i + 1).to_string() };
+            egui::Frame::new().fill(bg).corner_radius(16.0).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+                ui.label(RichText::new(format!("{mark}  {s}")).size(16.0).strong().color(fg));
+            });
+            if i < 2 {
+                ui.label(RichText::new("→").size(16.0).color(ui.visuals().weak_text_color()));
+            }
+        }
+    });
 }
 
 impl eframe::App for LoaderApp {
@@ -1417,5 +1608,79 @@ impl eframe::App for LoaderApp {
         for a in actions {
             self.apply(a, &ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str) -> Item {
+        let (series, number, description, kind, range, is_copy) = catalog::parse_name(name).unwrap();
+        let file = BinFile {
+            path: name.into(),
+            file_name: name.into(),
+            series,
+            number,
+            description,
+            kind,
+            media: Media::SdCard,
+            range,
+            size: 1,
+            in_used_folder: false,
+            is_copy,
+        };
+        Item { file, status: Status::Pending, note: None, pos: 0, of: 0 }
+    }
+
+    fn run(names: &[&str]) -> Run {
+        let mut items: Vec<Item> = names.iter().map(|n| item(n)).collect();
+        number_items(&mut items);
+        Run {
+            media: Media::SdCard,
+            kind: Kind::Letters,
+            items,
+            current: 0,
+            step: Step::WaitInsert { note: None },
+            drive: Some('D'),
+            confirm_cancel: false,
+            last_done: None,
+        }
+    }
+
+    #[test]
+    fn labels_count_within_each_number() {
+        let r = run(&[
+            "Bulk Nurture 2350 Short Letters-1-150.bin",
+            "Bulk Nurture 2350 Short Letters-151-300.bin",
+            "Bulk Nurture 2363 Top Letters-1-165.bin",
+            "Bulk Nurture 2350 Short Letters-301-450.bin",
+        ]);
+        let labels: Vec<String> = r.items.iter().map(Item::label).collect();
+        assert_eq!(labels, ["2350 - 1 of 3", "2350 - 2 of 3", "2363 - 1 of 1", "2350 - 3 of 3"]);
+    }
+
+    #[test]
+    fn failed_files_wait_for_an_explicit_retry() {
+        let mut r = run(&["Nurture 1 Top Letters-1-250.bin", "Nurture 1 Top Letters-251-500.bin", "Nurture 1 Top Letters-501-750.bin"]);
+        r.items[0].status = Status::Failed("Copy to card failed".into());
+        r.items[1].status = Status::Done { card: "D:".into() };
+        r.items[2].status = Status::Skipped;
+        r.current = 1;
+        assert_eq!(r.next_pending(), None, "failed/skipped files are not picked up again by themselves");
+        assert_eq!(r.problems(), vec![0, 2]);
+
+        r.retry(2);
+        assert_eq!(r.current, 2);
+        assert!(matches!(r.items[2].status, Status::Pending));
+        assert!(matches!(r.step, Step::WaitInsert { .. }));
+
+        r.step = Step::Working { card: dummy_card(), rx: mpsc::channel().1, msg: String::new() };
+        r.retry(0);
+        assert_eq!(r.current, 2, "never jump away from a card that is being written");
+    }
+
+    fn dummy_card() -> Card {
+        Card { letter: 'D', label: String::new(), file_system: "FAT32".into(), serial: 1, total_bytes: 1, free_bytes: 1 }
     }
 }

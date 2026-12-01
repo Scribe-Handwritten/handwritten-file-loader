@@ -12,7 +12,7 @@ Windows 10/11 app (Rust + egui) that loads Scribe chip files one card or drive a
 5. Check the list. Each file is one SD card or USB drive. Untick any you don't want.
 6. Press **Load N files → N SD cards**, then follow the prompts:
    insert card → **Load card** → the new file is copied and verified → the old file is deleted →
-   the card is ejected → label it → swap in the next card (same drive letter) → repeat.
+   label it (e.g. `2350 - 1 of 4`) → pull it out (no need to eject) → insert the next card → repeat.
 
 ## Safety checks
 
@@ -24,19 +24,23 @@ Windows 10/11 app (Rust + egui) that loads Scribe chip files one card or drive a
 - **Wrong-card error:** if any file on the inserted card has the same name as a file in the queue
   (already loaded or still to load), the card is refused. This replaces matching by serial number, because cloned cards all share one serial.
 - Copies the new file first and deletes the old file only after the copy is verified. If anything fails, the old file is kept.
-- Ejects the card properly (flush, dismount, eject) and then waits for it to be swapped. The swap is noticed
-  even if the drive letter never goes away: a new serial number, or the file just written no longer being there, also counts.
+- No ejecting: the file is flushed to the card and read back before the app says it's done, so the card can simply be
+  pulled out. The app notices it's gone (even if the drive letter stays) and moves on to the next one.
 - **Choose the drive at the start of every batch:** insert the first card and click its drive. The whole batch then uses only
   that drive letter, and other USB drives or card readers are ignored. The last drive picked is highlighted next time.
 - Warns when a number exists in more than one series. Loading is blocked until you pick a series.
 - Warns about missing or overlapping record ranges (e.g. 1-250 and 501-750 with no 251-500).
 - Hides files in "Used …" folders and "- Copy" files by default.
-- Writes every load to `%APPDATA%\Handwritten File Loader\load_log.csv`.
+- **Failures stay visible:** a chip file that fails or is skipped is marked in red in the list on the left, with the
+  reason, and listed again on the batch summary. Each one has a **↻ Retry** button, and the summary has **Retry all**.
+  Failed files are never retried by themselves, so the batch can't loop.
+- Writes every load, failure and skip to `%APPDATA%\Handwritten File Loader\load_log.csv`
+  (**Open load log** on the summary screen and in Settings).
 
 ## Settings (⚙)
 
 Source folders (add, remove, turn on/off), default drive letter, auto-load on insert,
-auto-eject, move loaded files into a "Used" folder, excluded drive letters, and text size.
+move loaded files into a "Used" folder, excluded drive letters, and text size.
 Stored in `%APPDATA%\Handwritten File Loader\config.json`.
 
 ## Updates
