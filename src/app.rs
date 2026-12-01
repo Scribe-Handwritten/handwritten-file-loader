@@ -148,6 +148,7 @@ pub struct LoaderApp {
 impl LoaderApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = Config::load();
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(cfg.zoom.clamp(0.7, 2.5));
         let mut app = Self {
             cfg,
@@ -1349,6 +1350,10 @@ impl eframe::App for LoaderApp {
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                ui.add(
+                    egui::Image::new(egui::include_image!("../assets/logo.svg"))
+                        .fit_to_exact_size(egui::vec2(73.0, 30.0)),
+                );
                 ui.label(RichText::new("Handwritten File Loader").size(20.0).strong());
                 ui.separator();
                 if self.scan_rx.is_some() {

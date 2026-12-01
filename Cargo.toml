@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 chrono = "0.4.45"
 eframe = "0.37.0"
+egui_extras = { version = "0.37", features = ["svg"] }
 regex = "1.13.2"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -14,3 +15,6 @@ sha2 = "0.11.3"
 ureq = "3"
 walkdir = "2.5.1"
 windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_Foundation", "Win32_System_IO", "Win32_Security"] }
+
+[build-dependencies]
+winresource = "0.1.34"
