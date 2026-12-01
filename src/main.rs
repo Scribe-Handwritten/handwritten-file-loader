@@ -5,9 +5,11 @@ mod catalog;
 mod config;
 mod drives;
 mod transfer;
+mod update;
 
 fn main() -> eframe::Result {
     drives::suppress_no_disk_dialogs();
+    update::cleanup_old();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Handwritten File Loader")

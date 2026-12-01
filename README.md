@@ -39,6 +39,29 @@ Source folders (add, remove, turn on/off), default drive letter, auto-load on in
 auto-eject, move loaded files into a "Used" folder, excluded drive letters, and text size.
 Stored in `%APPDATA%\Handwritten File Loader\config.json`.
 
+## Updates
+
+The app checks GitHub for a newer release when it starts and every 4 hours after that. When one exists, a green
+**⬇ Update to x.y.z** button appears in the top bar. Clicking it shows the release notes. **Update and restart**
+downloads the new exe, checks it, swaps it in place of the running one and restarts. Updating is blocked while a batch
+is loading. Settings → Updates has a **Check for updates now** button.
+
+Get the app from https://github.com/Scribe-Handwritten/handwritten-file-loader/releases/latest
+(download `Handwritten-File-Loader.exe`). Keep it in a folder you can write to, such as Documents or the Desktop,
+so it can update itself.
+
+## Releasing a new version
+
+Commit your changes on `main`, then run:
+
+```powershell
+.\release.ps1 0.3.0 "What changed, in a sentence or two."
+```
+
+This sets the version in `Cargo.toml`, commits, tags `v0.3.0` with your notes and pushes. GitHub Actions
+(`.github/workflows/release.yml`) then runs the tests, builds the exe and publishes the release. Every copy of the
+app sees the update on its next check.
+
 ## Building
 
 ```powershell

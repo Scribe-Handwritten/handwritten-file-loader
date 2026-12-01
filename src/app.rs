@@ -4,6 +4,7 @@ use crate::catalog::{self, BinFile, Kind, Media, SearchOutcome};
 use crate::config::{Config, SourceFolder};
 use crate::drives::{self, Card};
 use crate::transfer::{self, Progress};
+use crate::update::{self, Release};
 use eframe::egui::{self, Color32, RichText};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -101,6 +102,16 @@ enum Action {
     UseDrive(char),
 }
 
+enum UpdMsg {
+    Checked(Result<Option<Release>, String>),
+    Progress(u64, u64),
+    Installed(PathBuf),
+    Failed(String),
+}
+
+/// How often to look for a new version while the app stays open.
+const UPDATE_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
+
 // ---------------------------------------------------------------- app
 
 pub struct LoaderApp {
@@ -125,6 +136,13 @@ pub struct LoaderApp {
     run: Option<Run>,
     cards: Vec<Card>,
     last_poll: Option<Instant>,
+
+    upd_rx: Option<Receiver<UpdMsg>>,
+    upd_latest: Option<Release>,
+    upd_last_check: Option<Instant>,
+    upd_status: String,
+    upd_dialog: bool,
+    upd_progress: Option<(u64, u64)>,
 }
 
 impl LoaderApp {
@@ -150,6 +168,12 @@ impl LoaderApp {
             run: None,
             cards: vec![],
             last_poll: None,
+            upd_rx: None,
+            upd_latest: None,
+            upd_last_check: None,
+            upd_status: String::new(),
+            upd_dialog: false,
+            upd_progress: None,
         };
         app.start_scan(&cc.egui_ctx);
         app
@@ -239,6 +263,146 @@ impl LoaderApp {
             }
         }
         self.selected = vec![true; self.search.matches.len()];
+    }
+
+    // ------------------------------------------------------------ updates
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.upd_rx.is_some() {
+            return;
+        }
+        self.upd_last_check = Some(Instant::now());
+        self.upd_status = "Checking for updates…".into();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdMsg::Checked(update::check()));
+            ctx.request_repaint();
+        });
+        self.upd_rx = Some(rx);
+    }
+
+    fn start_install(&mut self, ctx: &egui::Context) {
+        let Some(rel) = self.upd_latest.clone() else { return };
+        if self.upd_rx.is_some() || self.run.is_some() {
+            return;
+        }
+        self.upd_progress = Some((0, rel.asset_size));
+        self.upd_status = format!("Downloading version {}…", rel.version);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = |got, total| {
+                let _ = tx.send(UpdMsg::Progress(got, total));
+                ctx.request_repaint();
+            };
+            let msg = match update::install(&rel, &report) {
+                Ok(exe) => UpdMsg::Installed(exe),
+                Err(e) => UpdMsg::Failed(e),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+        self.upd_rx = Some(rx);
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if self.upd_rx.is_none() && self.upd_last_check.is_none_or(|t| t.elapsed() >= UPDATE_EVERY) {
+            self.start_update_check(ctx);
+        }
+        let Some(rx) = &self.upd_rx else { return };
+        let mut done = false;
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                UpdMsg::Checked(Ok(Some(rel))) => {
+                    self.upd_status = format!("Version {} is available.", rel.version);
+                    self.upd_latest = Some(rel);
+                    done = true;
+                }
+                UpdMsg::Checked(Ok(None)) => {
+                    self.upd_status = format!("Up to date (version {}).", update::CURRENT);
+                    done = true;
+                }
+                UpdMsg::Checked(Err(e)) => {
+                    self.upd_status = e;
+                    done = true;
+                }
+                UpdMsg::Progress(got, total) => self.upd_progress = Some((got, total)),
+                UpdMsg::Installed(exe) => update::restart(&exe),
+                UpdMsg::Failed(e) => {
+                    self.upd_status = format!("Update failed: {e}");
+                    self.upd_progress = None;
+                    done = true;
+                }
+            }
+        }
+        if done {
+            self.upd_rx = None;
+        }
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.upd_dialog {
+            return;
+        }
+        let Some(rel) = self.upd_latest.clone() else {
+            self.upd_dialog = false;
+            return;
+        };
+        let mut open = true;
+        let mut install = false;
+        let mut later = false;
+        let busy = self.upd_progress.is_some();
+        egui::Window::new("Update available")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Version {}  →  {}", update::CURRENT, rel.version)).size(20.0).strong(),
+                );
+                ui.add_space(6.0);
+                if rel.notes.is_empty() {
+                    ui.label(RichText::new("No release notes.").weak());
+                } else {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.label(&rel.notes);
+                    });
+                }
+                ui.hyperlink_to("View on GitHub", &rel.page);
+                ui.add_space(10.0);
+                if let Some((got, total)) = self.upd_progress {
+                    let frac = if total > 0 { got as f32 / total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(frac).text(format!("{} of {}", kb(got), kb(total))));
+                    ui.label("The app will restart by itself when the download finishes.");
+                } else {
+                    if self.upd_status.starts_with("Update failed") {
+                        ui.colored_label(BAD_COLOR, &self.upd_status);
+                    }
+                    if self.run.is_some() {
+                        ui.colored_label(WARN_COLOR, "Finish or stop the current batch before updating.");
+                    }
+                    ui.horizontal(|ui| {
+                        let btn = egui::Button::new(RichText::new("Update and restart").size(18.0).strong().color(Color32::WHITE))
+                            .fill(OK_COLOR)
+                            .min_size(egui::vec2(220.0, 40.0));
+                        if ui.add_enabled(self.run.is_none(), btn).clicked() {
+                            install = true;
+                        }
+                        if ui.button("Later").clicked() {
+                            later = true;
+                        }
+                    });
+                }
+            });
+        if install {
+            self.start_install(ctx);
+        }
+        if (later || !open) && !busy {
+            self.upd_dialog = false;
+        }
     }
 
     // ------------------------------------------------------------ queue engine
@@ -978,6 +1142,9 @@ impl LoaderApp {
     // ------------------------------------------------------------ UI: settings
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
+        let checking = self.upd_rx.is_some();
+        let upd_status = self.upd_status.clone();
+        let mut check_now = false;
         let Some(draft) = self.settings.as_mut() else { return };
         let mut open = true;
         let mut save = false;
@@ -1046,6 +1213,24 @@ impl LoaderApp {
                 });
 
                 ui.separator();
+                ui.label(RichText::new("Updates").strong());
+                ui.horizontal(|ui| {
+                    ui.label(format!("Version {}", update::CURRENT));
+                    if ui.add_enabled(!checking, egui::Button::new("Check for updates now")).clicked() {
+                        check_now = true;
+                    }
+                    if checking {
+                        ui.spinner();
+                    }
+                    ui.label(RichText::new(upd_status.as_str()).weak());
+                });
+                ui.label(
+                    RichText::new(format!("New versions come from github.com/{}/releases and are checked automatically.", update::REPO))
+                        .weak()
+                        .small(),
+                );
+
+                ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Text size:");
                     ui.add(egui::Slider::new(&mut draft.zoom, 0.8..=2.0).step_by(0.1));
@@ -1080,6 +1265,9 @@ impl LoaderApp {
             }
         } else if cancel || !open {
             self.settings = None;
+        }
+        if check_now {
+            self.start_update_check(ctx);
         }
     }
 }
@@ -1150,6 +1338,7 @@ impl eframe::App for LoaderApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
         self.tick(ctx);
+        self.poll_update(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1173,6 +1362,16 @@ impl eframe::App for LoaderApp {
                     if ui.add_enabled(!running && self.scan_rx.is_none(), egui::Button::new("⟳ Rescan")).clicked() {
                         self.start_scan(&ctx);
                     }
+                    if let Some(rel) = &self.upd_latest {
+                        let btn = egui::Button::new(
+                            RichText::new(format!("⬇ Update to {}", rel.version)).strong().color(Color32::WHITE),
+                        )
+                        .fill(OK_COLOR);
+                        if ui.add(btn).on_hover_text("A new version is available. Click to see what's new.").clicked() {
+                            self.upd_dialog = true;
+                        }
+                    }
+                    ui.label(RichText::new(format!("v{}", update::CURRENT)).weak());
                 });
             });
             for p in self.scan_problems.iter().chain(self.settings_msg.iter()) {
@@ -1208,6 +1407,7 @@ impl eframe::App for LoaderApp {
         }
 
         self.settings_ui(&ctx);
+        self.update_dialog(&ctx);
 
         for a in actions {
             self.apply(a, &ctx);
