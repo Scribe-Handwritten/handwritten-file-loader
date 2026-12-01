@@ -14,6 +14,13 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
+# cargo and git print progress on stderr; run them through cmd so Windows PowerShell
+# doesn't treat that as an error, and stop only on a real failure (non-zero exit code).
+function Invoke-Native([string]$What, [string]$Command) {
+    cmd /c "$Command 2>&1" | ForEach-Object { "$_" }
+    if ($LASTEXITCODE) { throw "$What failed (exit code $LASTEXITCODE)." }
+}
+
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 1.2.3" }
 if (git status --porcelain) { throw "You have uncommitted changes. Commit them first, then run this again." }
 if ((git rev-parse --abbrev-ref HEAD) -ne 'main') { throw "Switch to the main branch first." }
@@ -25,11 +32,18 @@ if ([version]$Version -le [version]$current) { throw "New version $Version must 
 $toml = [regex]::Replace($toml, '(?m)^version = ".+"', "version = `"$Version`"", 1)
 [IO.File]::WriteAllText("$PSScriptRoot\Cargo.toml", $toml, (New-Object Text.UTF8Encoding $false))
 
-cargo build --release          # also refreshes Cargo.lock
-if ($LASTEXITCODE) { throw "Build failed; nothing was committed." }
+try {
+    Invoke-Native "Build" "cargo build --release"   # also refreshes Cargo.lock
+} catch {
+    git checkout -- Cargo.toml Cargo.lock
+    throw "Build failed; the version change was undone and nothing was committed."
+}
 
-git add Cargo.toml Cargo.lock
-git commit -m "Release v$Version"
-git tag -a "v$Version" -m $Notes
-git push origin main "v$Version"
+Invoke-Native "Commit" "git add Cargo.toml Cargo.lock"
+Invoke-Native "Commit" "git commit -q -m ""Release v$Version"""
+$notesFile = [IO.Path]::GetTempFileName()
+[IO.File]::WriteAllText($notesFile, $Notes, (New-Object Text.UTF8Encoding $false))
+Invoke-Native "Tag" "git tag -a v$Version -F ""$notesFile"""
+Remove-Item $notesFile
+Invoke-Native "Push" "git push origin main v$Version"
 Write-Host "`nPushed v$Version. Watch the build: https://github.com/Scribe-Handwritten/handwritten-file-loader/actions"
