@@ -7,12 +7,12 @@ Windows 10/11 app (Rust + egui) that loads Scribe chip files one card or drive a
 
 1. Pick **SD CARD** (`.bin` files only) or **USB DRIVE** (`.saf` files only). The choice is remembered.
 2. Pick **LETTERS**, **ENVELOPES** or **OTHER** (names, signatures, greetings…). A batch holds only one of them.
-3. (No series to pick: if a number exists in two series, e.g. Nurture and Bulk Nurture, the app asks which one.)
-4. Type file numbers, e.g. `2345, 2347` or `2345-2350`, **or part of a file name**, e.g. `Ashley Buck T1`.
+3. Type file numbers, e.g. `2345, 2347` or `2345-2350`, **or part of a file name**, e.g. `Ashley Buck T1`.
    Name search matches whole words for anything with a digit (`T1` won't find `T10`) and the start of other words
    (`ash` finds `Ashley`). The record range at the end of the name is ignored.
-5. Check the list. Each file is one SD card or USB drive. Untick any you don't want.
-6. Press **Load N files → N SD cards**, then follow the prompts:
+4. Check the list. If a number exists in two series (e.g. Nurture and Bulk Nurture), click which one.
+   Each file is one SD card or USB drive. Untick any you don't want.
+5. Press **Load N files → N SD cards**, then follow the prompts:
    insert card → **Load card** → the new file is copied and verified → the old file is deleted →
    label it (e.g. `2350 - 1 of 4`) → pull it out (no need to eject) → insert the next card → repeat.
 
@@ -30,7 +30,7 @@ Windows 10/11 app (Rust + egui) that loads Scribe chip files one card or drive a
   pulled out. The app notices it's gone (even if the drive letter stays) and moves on to the next one.
 - **Choose the drive at the start of every batch:** insert the first card and click its drive. The whole batch then uses only
   that drive letter, and other USB drives or card readers are ignored. The last drive picked is highlighted next time.
-- Warns when a number exists in more than one series. Loading is blocked until you pick a series.
+- Warns when a number exists in more than one series. Loading is blocked until you click which series.
 - Warns about missing or overlapping record ranges (e.g. 1-250 and 501-750 with no 251-500).
 - Hides files in "Used …" folders and "- Copy" files by default.
 - **Failures stay visible:** a chip file that fails or is skipped is marked in red in the list on the left, with the
