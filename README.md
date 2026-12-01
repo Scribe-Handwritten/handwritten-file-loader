@@ -1,0 +1,48 @@
+# Handwritten File Loader
+
+Windows 10/11 app (Rust + egui) that loads Scribe chip files one card or drive at a time:
+`.bin` files onto **SD cards** (old machines) or `.saf` files onto **USB drives** (new machines).
+
+## Using it
+
+1. Pick **SD CARD** (`.bin` files only) or **USB DRIVE** (`.saf` files only). The choice is remembered.
+2. Pick **LETTERS** or **ENVELOPES**. A batch holds only one of the two.
+3. Pick a series (Nurture / Bulk Nurture / Bulk QR) or leave it on "All series".
+4. Type file numbers, e.g. `2345, 2347` or `2345-2350`.
+5. Check the list. Each file is one SD card or USB drive. Untick any you don't want.
+6. Press **Load N files → N SD cards**, then follow the prompts:
+   insert card → **Load card** → the new file is copied and verified → the old file is deleted →
+   the card is ejected → label it → swap in the next card (same drive letter) → repeat.
+
+## Safety checks
+
+- Writes only to *removable* drives that have a card in them, never to C:, G: or fixed disks.
+- Refuses to continue if more than one card is inserted.
+- Only the batch's file type is touched: `.bin` on SD cards, `.saf` on USB drives. Other files are kept, and so is any
+  file with "setup" in its name (e.g. `USE_FOR_INTIAL_SETUP.saf`).
+- Reads the file back from the card and compares SHA-256 with the source. It also checks that exactly one `.bin` (SD) or `.saf` (USB) file is left.
+- **Wrong-card error:** if any file on the inserted card has the same name as a file in the queue
+  (already loaded or still to load), the card is refused. This replaces matching by serial number, because cloned cards all share one serial.
+- Copies the new file first and deletes the old file only after the copy is verified. If anything fails, the old file is kept.
+- Ejects the card properly (flush, dismount, eject) and then waits for it to be swapped. The swap is noticed
+  even if the drive letter never goes away: a new serial number, or the file just written no longer being there, also counts.
+- **Choose the drive at the start of every batch:** insert the first card and click its drive. The whole batch then uses only
+  that drive letter, and other USB drives or card readers are ignored. The last drive picked is highlighted next time.
+- Warns when a number exists in more than one series. Loading is blocked until you pick a series.
+- Warns about missing or overlapping record ranges (e.g. 1-250 and 501-750 with no 251-500).
+- Hides files in "Used …" folders and "- Copy" files by default.
+- Writes every load to `%APPDATA%\Handwritten File Loader\load_log.csv`.
+
+## Settings (⚙)
+
+Source folders (add, remove, turn on/off), default drive letter, auto-load on insert,
+auto-eject, move loaded files into a "Used" folder, excluded drive letters, and text size.
+Stored in `%APPDATA%\Handwritten File Loader\config.json`.
+
+## Building
+
+```powershell
+cargo build --release
+```
+
+The exe is `target\release\handwritten_file_loader.exe`. Run the tests with `cargo test`.
