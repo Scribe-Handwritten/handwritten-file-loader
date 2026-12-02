@@ -184,12 +184,20 @@ pub fn log_path() -> PathBuf {
     crate::config::app_dir().join("load_log.csv")
 }
 
+/// Open File Explorer at `path`: a file is shown selected in its folder, a folder is opened.
+/// Explorer needs `/select,"C: bile.csv"` exactly; normal argument quoting would wrap the
+/// whole thing in quotes, which Explorer ignores (it opens Documents instead).
+pub fn show_in_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    let arg = if path.is_file() { format!("/select,\"{}\"", path.display()) } else { format!("\"{}\"", path.display()) };
+    let _ = std::process::Command::new("explorer").raw_arg(arg).spawn();
+}
+
 /// Show the load log in File Explorer (selected), creating the folder if needed.
 pub fn open_log() {
-    let path = log_path();
     let _ = fs::create_dir_all(crate::config::app_dir());
-    let arg = if path.exists() { format!("/select,{}", path.display()) } else { crate::config::app_dir().display().to_string() };
-    let _ = std::process::Command::new("explorer").arg(arg).spawn();
+    let path = log_path();
+    show_in_explorer(if path.exists() { &path } else { path.parent().unwrap_or(&path) });
 }
 
 pub fn log_load(line: &[&str]) {

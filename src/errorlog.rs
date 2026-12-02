@@ -111,15 +111,17 @@ pub fn ensure_folder() -> Result<(), String> {
 
 /// Open the shared log folder in File Explorer (or the local copy if it isn't reachable).
 pub fn open() {
-    let shared = folder();
-    let target = if !shared.is_empty() && Path::new(&shared).is_dir() {
-        shared
+    let shared = PathBuf::from(folder());
+    let target = if !shared.as_os_str().is_empty() && shared.is_dir() {
+        // Select this computer's file for this month if there is one yet.
+        let mine = shared_file(&shared);
+        if mine.exists() { mine } else { shared }
     } else {
-        let p = local_path();
         let _ = fs::create_dir_all(crate::config::app_dir());
-        if p.exists() { format!("/select,{}", p.display()) } else { crate::config::app_dir().display().to_string() }
+        let p = local_path();
+        if p.exists() { p } else { crate::config::app_dir() }
     };
-    let _ = std::process::Command::new("explorer").arg(target).spawn();
+    crate::transfer::show_in_explorer(&target);
 }
 
 /// Write crashes to the log before the app closes.
