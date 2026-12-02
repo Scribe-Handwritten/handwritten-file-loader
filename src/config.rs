@@ -33,6 +33,8 @@ pub struct Config {
     pub card_drive: String,
     /// UI zoom.
     pub zoom: f32,
+    /// Shared folder for the error log (one file per computer per month). Empty = local only.
+    pub error_log_folder: String,
     /// Which default folders have been added to `sources` (so new defaults reach old configs once).
     /// Missing from older settings files, which must read as 0.
     #[serde(default)]
@@ -62,6 +64,7 @@ impl Default for Config {
             excluded_drives: String::new(),
             card_drive: String::new(),
             zoom: 1.2,
+            error_log_folder: crate::errorlog::DEFAULT_FOLDER.into(),
             defaults_version: DEFAULTS_VERSION,
         }
     }

@@ -3,6 +3,7 @@
 use crate::catalog::{self, BinFile, Kind, Media, SearchOutcome};
 use crate::config::{Config, SourceFolder};
 use crate::drives::{self, Card};
+use crate::errorlog;
 use crate::transfer::{self, Progress};
 use crate::update::{self, Release};
 use eframe::egui::{self, Color32, RichText};
@@ -198,6 +199,10 @@ pub struct LoaderApp {
 impl LoaderApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = Config::load();
+        errorlog::set_folder(&cfg.error_log_folder);
+        std::thread::spawn(|| {
+            let _ = errorlog::ensure_folder();
+        });
         egui_extras::install_image_loaders(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(cfg.zoom.clamp(0.7, 2.5));
         let mut app = Self {
@@ -253,6 +258,9 @@ impl LoaderApp {
         let saf = res.files.iter().filter(|f| f.media == Media::UsbDrive).count();
         self.scan_summary =
             format!("{} .bin and {saf} .saf files found in {:.1}s", res.files.len() - saf, secs);
+        for e in &res.errors {
+            errorlog::log("SCAN", "", "", e);
+        }
         self.scan_problems = res.errors;
         if !res.unparsed.is_empty() {
             self.scan_problems.push(format!(
@@ -382,6 +390,7 @@ impl LoaderApp {
                 UpdMsg::Progress(got, total) => self.upd_progress = Some((got, total)),
                 UpdMsg::Installed(exe) => update::restart(&exe),
                 UpdMsg::Failed(e) => {
+                    errorlog::log("UPDATE FAILED", "", "", &e);
                     self.upd_status = format!("Update failed: {e}");
                     self.upd_progress = None;
                     done = true;
@@ -546,7 +555,10 @@ impl LoaderApp {
                             if self.cfg.move_to_used {
                                 item.note = Some(match transfer::move_to_used(&item.file.path, &self.cfg.used_folder_name) {
                                     Ok(p) => format!("Moved source to {}", p.parent().unwrap_or(&p).display()),
-                                    Err(e) => format!("Could not move source to Used folder: {e}"),
+                                    Err(e) => {
+                                        errorlog::log("MOVE TO USED FAILED", &item.file.path.display().to_string(), "", &e);
+                                        format!("Could not move source to Used folder: {e}")
+                                    }
                                 });
                             }
                             run.step = Step::WaitRemove { card, written: Some(report.written.clone()) };
@@ -564,6 +576,12 @@ impl LoaderApp {
                                 &format!("{:08X}", card.serial),
                                 &err,
                             ]);
+                            errorlog::log(
+                                "LOAD FAILED",
+                                &item.file.path.display().to_string(),
+                                &format!("{}: (serial {:08X})", card.letter, card.serial),
+                                &err,
+                            );
                             run.step = Step::Failed { card: Some(card), err };
                             break;
                         }
@@ -1311,7 +1329,7 @@ impl LoaderApp {
                                     alert(
                                         ui,
                                         OK_COLOR,
-                                        &format!("✔ {label} loaded and verified\nWrite on the {unit}:  {label}\nSafe to pull it out now. No need to eject."),
+                                        &format!("✔ {label} loaded and verified\nWrite on the {unit}:  {label}\nYou can pull it out now."),
                                     );
                                 } else {
                                     alert(ui, WARN_COLOR, &format!("⤼ {label} skipped"));
@@ -1518,6 +1536,33 @@ impl LoaderApp {
                     ui.label(RichText::new(format!("New versions come from github.com/{}/releases and are checked automatically.", update::REPO)).weak());
                 });
 
+                section(ui, "Error log", draft.error_log_folder != saved.error_log_folder, &mut |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Failed loads, folders that can't be read, failed updates and crashes are written here, one file per computer per month. A copy is always kept on this computer too.",
+                        )
+                        .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut draft.error_log_folder).desired_width((ui.available_width() - 330.0).max(240.0)));
+                        if ui.button("Browse…").clicked()
+                            && let Some(p) = rfd::FileDialog::new().pick_folder()
+                        {
+                            draft.error_log_folder = p.display().to_string();
+                        }
+                        if ui.button("Open error log").clicked() {
+                            errorlog::open();
+                        }
+                    });
+                    if draft.error_log_folder.trim().is_empty() {
+                        ui.label(RichText::new("Empty: errors are only kept on this computer.").color(WARN_COLOR));
+                    } else if !Path::new(draft.error_log_folder.trim()).is_dir() {
+                        ui.label(RichText::new("Folder doesn't exist yet. It's created when you save (Google Drive must be running).").color(WARN_COLOR));
+                    }
+                    let mine = errorlog::shared_file(Path::new("x"));
+                    ui.label(RichText::new(format!("This computer writes to: {}", mine.file_name().unwrap_or_default().to_string_lossy())).weak());
+                });
+
                 section(ui, "Files", false, &mut |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("Settings and load_log.csv are kept in {}", crate::config::app_dir().display())).weak());
@@ -1545,7 +1590,11 @@ impl LoaderApp {
             let draft = self.settings.clone().unwrap();
             let rescan = draft.sources != self.cfg.sources;
             self.cfg = draft;
+            errorlog::set_folder(&self.cfg.error_log_folder);
             self.settings_msg = self.cfg.save().err().map(|e| format!("Could not save settings: {e}"));
+            if self.settings_msg.is_none() {
+                self.settings_msg = errorlog::ensure_folder().err().map(|e| format!("Error log folder: {e}"));
+            }
             if self.settings_msg.is_none() {
                 self.settings_saved_at = Some(Instant::now());
             }

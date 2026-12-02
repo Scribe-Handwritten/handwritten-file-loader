@@ -4,10 +4,12 @@ mod app;
 mod catalog;
 mod config;
 mod drives;
+mod errorlog;
 mod transfer;
 mod update;
 
 fn main() -> eframe::Result {
+    errorlog::install_panic_hook();
     drives::suppress_no_disk_dialogs();
     update::cleanup_old();
     let options = eframe::NativeOptions {

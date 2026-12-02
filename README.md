@@ -45,6 +45,14 @@ By default the app searches Scribe Nurture, Scribe Bulk Nurture and `Mailing Fil
 (the last one is added automatically to older settings too). White Glove files don't follow
 "<Series> <Number>", so they're labeled by their name instead, e.g. `Ashley Buck T1 Envelopes - 1 of 6`.
 
+## Error log
+
+Failed loads, folders that can't be read, failed updates, failed moves to "Used" and crashes are written to
+`Scribe Tools\Handwritten File Loader Logs` on the shared drive (created automatically), one file per computer
+per month, e.g. `2026-12 DESKTOP-DPSKJOM.csv`, so two machines never write the same Drive file. A copy is always kept
+in `%APPDATA%\Handwritten File Loader\errors.csv`, so nothing is lost when Google Drive isn't running. The folder can
+be changed (or cleared) in Settings → Error log, which also has an **Open error log** button.
+
 ## Settings (⚙)
 
 Settings is a page, not a pop-up. It scrolls, and a bar pinned to the bottom shows **● Unsaved changes** with
