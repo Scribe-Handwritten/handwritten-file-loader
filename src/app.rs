@@ -163,6 +163,8 @@ pub struct LoaderApp {
     cfg: Config,
     settings: Option<Config>,
     settings_msg: Option<String>,
+    /// When settings were last saved (shows "✔ Settings saved" for a moment).
+    settings_saved_at: Option<Instant>,
 
     scan_rx: Option<(Receiver<catalog::ScanResult>, Instant)>,
     files: Vec<BinFile>,
@@ -202,6 +204,7 @@ impl LoaderApp {
             cfg,
             settings: None,
             settings_msg: None,
+            settings_saved_at: None,
             scan_rx: None,
             files: vec![],
             scan_summary: String::new(),
@@ -1348,134 +1351,214 @@ impl LoaderApp {
 
     // ------------------------------------------------------------ UI: settings
 
-    fn settings_ui(&mut self, ctx: &egui::Context) {
+    /// Settings as a full page: scrollable sections, and a bar pinned to the bottom that shows
+    /// unsaved changes with Save / Discard, so it's always reachable at any text size.
+    fn settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let saved = self.cfg.clone();
         let checking = self.upd_rx.is_some();
         let upd_status = self.upd_status.clone();
         let mut check_now = false;
-        let Some(draft) = self.settings.as_mut() else { return };
-        let mut open = true;
         let mut save = false;
-        let mut cancel = false;
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(720.0)
-            .show(ctx, |ui| {
-                ui.label(RichText::new("Folders to search for .bin and .saf files (subfolders included)").strong());
-                let mut remove = None;
-                for (i, src) in draft.sources.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut src.enabled, "");
-                        ui.add(egui::TextEdit::singleline(&mut src.path).desired_width(480.0));
-                        if ui.button("Browse…").clicked()
-                            && let Some(p) = rfd::FileDialog::new().set_directory(&src.path).pick_folder()
-                        {
-                            src.path = p.display().to_string();
-                        }
-                        if ui.button("Remove").clicked() {
-                            remove = Some(i);
-                        }
-                        if !Path::new(src.path.trim()).is_dir() {
-                            ui.colored_label(BAD_COLOR, "not found");
-                        }
-                    });
+        let mut discard = false;
+        let mut close = false;
+        let just_saved = self.settings_saved_at.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+        let Some(draft) = self.settings.as_mut() else { return };
+        let dirty = *draft != saved;
+
+        // ---------------------------------------------------------------- pinned bar
+        let bar_fill = if dirty { WARN_COLOR.gamma_multiply(0.18) } else { ui.visuals().panel_fill };
+        egui::Panel::bottom("settings_bar").frame(egui::Frame::new().fill(bar_fill).inner_margin(egui::Margin::symmetric(16, 10))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if dirty {
+                    ui.label(RichText::new("● Unsaved changes").size(20.0).strong().color(WARN_COLOR));
+                    ui.label(RichText::new("Press Save settings to keep them.").size(16.0));
+                } else if just_saved {
+                    ui.label(RichText::new("✔ Settings saved").size(20.0).strong().color(OK_COLOR));
+                } else {
+                    ui.label(RichText::new("No changes").size(16.0).weak());
                 }
-                if let Some(i) = remove {
-                    draft.sources.remove(i);
-                }
-                if ui.button("➕ Add folder…").clicked()
-                    && let Some(p) = rfd::FileDialog::new().pick_folder()
-                {
-                    draft.sources.push(SourceFolder { path: p.display().to_string(), enabled: true });
-                }
-
-                ui.separator();
-                ui.label(RichText::new("SD cards and USB drives").strong());
-                ui.label(
-                    RichText::new("SD cards get .bin files and USB drives get .saf files. Only that type is removed; other files (and anything named \"setup\") are left alone.")
-                        .weak()
-                        .small(),
-                );
-                ui.horizontal(|ui| {
-                    ui.label("Default drive letter:");
-                    ui.add(egui::TextEdit::singleline(&mut draft.card_drive).hint_text("e.g. D").desired_width(50.0));
-                    ui.label(RichText::new("Highlighted when choosing the drive at the start of a batch. Updated each time you pick one.").weak().small());
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Never use these drive letters:");
-                    ui.add(egui::TextEdit::singleline(&mut draft.excluded_drives).hint_text("e.g. E F").desired_width(100.0));
-                });
-                ui.checkbox(&mut draft.auto_load, "Load automatically as soon as a card or drive is inserted (no button click)");
-
-                ui.separator();
-                ui.label(RichText::new("After loading").strong());
-                ui.checkbox(&mut draft.move_to_used, "Move each loaded source file into a \"Used\" folder next to it");
-                ui.add_enabled_ui(draft.move_to_used, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Folder name if none exists yet:");
-                        ui.add(egui::TextEdit::singleline(&mut draft.used_folder_name).desired_width(160.0));
-                    });
-                    ui.label(RichText::new("If a folder starting with \"Used\" already exists beside the file it is used instead.").weak().small());
-                });
-
-                ui.separator();
-                ui.label(RichText::new("Updates").strong());
-                ui.horizontal(|ui| {
-                    ui.label(format!("Version {}", update::CURRENT));
-                    if ui.add_enabled(!checking, egui::Button::new("Check for updates now")).clicked() {
-                        check_now = true;
-                    }
-                    if checking {
-                        ui.spinner();
-                    }
-                    ui.label(RichText::new(upd_status.as_str()).weak());
-                });
-                ui.label(
-                    RichText::new(format!("New versions come from github.com/{}/releases and are checked automatically.", update::REPO))
-                        .weak()
-                        .small(),
-                );
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Text size:");
-                    ui.add(egui::Slider::new(&mut draft.zoom, 0.8..=2.0).step_by(0.1));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Settings and load_log.csv are kept in {}", crate::config::app_dir().display()))
-                            .weak()
-                            .small(),
-                    );
-                    if ui.small_button("Open load log").clicked() {
-                        transfer::open_log();
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Save").strong()).clicked() {
-                        save = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                    if ui.button("Restore defaults").clicked() {
-                        *draft = Config::default();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if dirty {
+                        let btn = egui::Button::new(RichText::new("Save settings").size(20.0).strong().color(Color32::WHITE))
+                            .fill(OK_COLOR)
+                            .corner_radius(8.0)
+                            .min_size(egui::vec2(200.0, 48.0));
+                        if ui.add(btn).clicked() {
+                            save = true;
+                        }
+                        if ui.add(egui::Button::new(RichText::new("Discard changes").size(17.0)).min_size(egui::vec2(160.0, 48.0))).clicked() {
+                            discard = true;
+                        }
+                    } else {
+                        let btn = egui::Button::new(RichText::new("← Back").size(20.0).strong()).corner_radius(8.0).min_size(egui::vec2(160.0, 48.0));
+                        if ui.add(btn).clicked() {
+                            close = true;
+                        }
                     }
                 });
             });
+            if let Some(m) = &self.settings_msg {
+                ui.colored_label(BAD_COLOR, m);
+            }
+        });
+
+        // ---------------------------------------------------------------- sections
+        let section = |ui: &mut egui::Ui, title: &str, changed: bool, body: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(if changed { 2.0 } else { 1.0 }, if changed { WARN_COLOR } else { ui.visuals().widgets.noninteractive.bg_stroke.color }))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).size(20.0).strong());
+                        if changed {
+                            ui.label(RichText::new("changed").strong().color(WARN_COLOR));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    body(ui);
+                });
+            ui.add_space(12.0);
+        };
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Settings").size(28.0).strong());
+                ui.add_space(10.0);
+
+                section(ui, "Folders to search", draft.sources != saved.sources, &mut |ui| {
+                    ui.label(RichText::new("Subfolders are included. Untick a folder to skip it without removing it.").weak());
+                    let mut remove = None;
+                    for (i, src) in draft.sources.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut src.enabled, "");
+                            ui.add(egui::TextEdit::singleline(&mut src.path).desired_width((ui.available_width() - 260.0).max(240.0)));
+                            if ui.button("Browse…").clicked()
+                                && let Some(p) = rfd::FileDialog::new().set_directory(&src.path).pick_folder()
+                            {
+                                src.path = p.display().to_string();
+                            }
+                            if ui.button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            if !Path::new(src.path.trim()).is_dir() {
+                                ui.colored_label(BAD_COLOR, "not found");
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        draft.sources.remove(i);
+                    }
+                    if ui.button("➕ Add folder…").clicked()
+                        && let Some(p) = rfd::FileDialog::new().pick_folder()
+                    {
+                        draft.sources.push(SourceFolder { path: p.display().to_string(), enabled: true });
+                    }
+                });
+
+                let drives_changed = draft.card_drive != saved.card_drive
+                    || draft.excluded_drives != saved.excluded_drives
+                    || draft.auto_load != saved.auto_load;
+                section(ui, "SD cards and USB drives", drives_changed, &mut |ui| {
+                    ui.label(
+                        RichText::new("SD cards get .bin files and USB drives get .saf files. Only that type is removed; other files (and anything named \"setup\") are left alone.")
+                            .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Default drive letter:");
+                        ui.add(egui::TextEdit::singleline(&mut draft.card_drive).hint_text("e.g. D").desired_width(50.0));
+                        ui.label(RichText::new("Highlighted when choosing the drive. Updated each time you pick one.").weak());
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Never use these drive letters:");
+                        ui.add(egui::TextEdit::singleline(&mut draft.excluded_drives).hint_text("e.g. E F").desired_width(100.0));
+                    });
+                    ui.checkbox(&mut draft.auto_load, "Load automatically as soon as a card or drive is inserted (no button click)");
+                });
+
+                let after_changed = draft.move_to_used != saved.move_to_used || draft.used_folder_name != saved.used_folder_name;
+                section(ui, "After loading", after_changed, &mut |ui| {
+                    ui.checkbox(&mut draft.move_to_used, "Move each loaded source file into a \"Used\" folder next to it");
+                    ui.add_enabled_ui(draft.move_to_used, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Folder name if none exists yet:");
+                            ui.add(egui::TextEdit::singleline(&mut draft.used_folder_name).desired_width(160.0));
+                        });
+                        ui.label(RichText::new("If a folder starting with \"Used\" already exists beside the file, it is used instead.").weak());
+                    });
+                });
+
+                section(ui, "Text size", draft.zoom != saved.zoom, &mut |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(draft.zoom > 0.85, egui::Button::new(RichText::new("A−").size(18.0)).min_size(egui::vec2(48.0, 36.0))).clicked() {
+                            draft.zoom = ((draft.zoom - 0.1) * 10.0).round() / 10.0;
+                        }
+                        ui.label(RichText::new(format!("{:.0}%", draft.zoom * 100.0)).size(20.0).strong());
+                        if ui.add_enabled(draft.zoom < 1.95, egui::Button::new(RichText::new("A+").size(18.0)).min_size(egui::vec2(48.0, 36.0))).clicked() {
+                            draft.zoom = ((draft.zoom + 0.1) * 10.0).round() / 10.0;
+                        }
+                        ui.label(RichText::new("Changes show right away. Save to keep it.").weak());
+                    });
+                });
+
+                section(ui, "Updates", false, &mut |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Version {}", update::CURRENT)).strong());
+                        if ui.add_enabled(!checking, egui::Button::new("Check for updates now")).clicked() {
+                            check_now = true;
+                        }
+                        if checking {
+                            ui.spinner();
+                        }
+                        ui.label(RichText::new(upd_status.as_str()).weak());
+                    });
+                    ui.label(RichText::new(format!("New versions come from github.com/{}/releases and are checked automatically.", update::REPO)).weak());
+                });
+
+                section(ui, "Files", false, &mut |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Settings and load_log.csv are kept in {}", crate::config::app_dir().display())).weak());
+                        if ui.button("Open load log").clicked() {
+                            transfer::open_log();
+                        }
+                    });
+                });
+
+                if ui.button("Restore default settings").on_hover_text("Fills in the defaults. Nothing is saved until you press Save settings.").clicked() {
+                    let card_drive = draft.card_drive.clone();
+                    *draft = Config { card_drive, ..Config::default() };
+                }
+                ui.add_space(20.0);
+            });
+        });
+
+        // Preview the text size while editing; put it back if the change is discarded.
+        let zoom = self.settings.as_ref().map(|d| d.zoom).unwrap_or(saved.zoom);
+        if (ctx.zoom_factor() - zoom).abs() > 0.001 && !discard && !close {
+            ctx.set_zoom_factor(zoom.clamp(0.7, 2.5));
+        }
 
         if save {
-            let draft = self.settings.take().unwrap();
+            let draft = self.settings.clone().unwrap();
             let rescan = draft.sources != self.cfg.sources;
-            ctx.set_zoom_factor(draft.zoom.clamp(0.7, 2.5));
             self.cfg = draft;
             self.settings_msg = self.cfg.save().err().map(|e| format!("Could not save settings: {e}"));
+            if self.settings_msg.is_none() {
+                self.settings_saved_at = Some(Instant::now());
+            }
             if rescan {
                 self.start_scan(ctx);
             }
-        } else if cancel || !open {
+        } else if discard {
+            self.settings = Some(self.cfg.clone());
+            ctx.set_zoom_factor(self.cfg.zoom.clamp(0.7, 2.5));
+        } else if close {
             self.settings = None;
+            self.settings_saved_at = None;
+            ctx.set_zoom_factor(self.cfg.zoom.clamp(0.7, 2.5));
         }
         if check_now {
             self.start_update_check(ctx);
@@ -1610,6 +1693,8 @@ impl eframe::App for LoaderApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!running && self.settings.is_none(), egui::Button::new("⚙ Settings")).clicked() {
                         self.settings = Some(self.cfg.clone());
+                        self.settings_saved_at = None;
+                        self.settings_msg = None;
                     }
                     if ui.add_enabled(!running && self.scan_rx.is_none(), egui::Button::new("⟳ Rescan")).clicked() {
                         self.start_scan(&ctx);
@@ -1626,7 +1711,7 @@ impl eframe::App for LoaderApp {
                     ui.label(RichText::new(format!("v{}", update::CURRENT)).weak());
                 });
             });
-            for p in self.scan_problems.iter().chain(self.settings_msg.iter()) {
+            for p in self.scan_problems.iter() {
                 ui.colored_label(WARN_COLOR, p);
             }
             ui.add_space(4.0);
@@ -1654,11 +1739,12 @@ impl eframe::App for LoaderApp {
 
         if running {
             self.run_ui(ui, &mut actions);
+        } else if self.settings.is_some() {
+            self.settings_page(ui, &ctx);
         } else {
             egui::CentralPanel::default().show(ui, |ui| self.selection_ui(ui, &mut actions));
         }
 
-        self.settings_ui(&ctx);
         self.update_dialog(&ctx);
 
         for a in actions {

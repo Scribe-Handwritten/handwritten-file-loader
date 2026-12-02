@@ -47,6 +47,10 @@ By default the app searches Scribe Nurture, Scribe Bulk Nurture and `Mailing Fil
 
 ## Settings (⚙)
 
+Settings is a page, not a pop-up. It scrolls, and a bar pinned to the bottom shows **● Unsaved changes** with
+**Save settings** / **Discard changes** whenever something differs from what is saved. Text size changes show right
+away as a preview and are only kept after saving.
+
 Source folders (add, remove, turn on/off), default drive letter, auto-load on insert,
 move loaded files into a "Used" folder, excluded drive letters, and text size.
 Stored in `%APPDATA%\Handwritten File Loader\config.json`.
