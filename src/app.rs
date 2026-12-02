@@ -1032,6 +1032,9 @@ impl LoaderApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let busy = matches!(run.step, Step::Working { .. });
                         if matches!(run.step, Step::Finished) {
+                            if ui.button(RichText::new("New batch").strong()).clicked() {
+                                actions.push(Action::CloseRun);
+                            }
                             return;
                         }
                         if run.confirm_cancel {
@@ -1125,6 +1128,22 @@ impl LoaderApp {
                         );
                         ui.label(RichText::new(format!("{done_count} of {n} {unit}s loaded")).size(20.0));
                         ui.add_space(14.0);
+                        // Main action first, so it's on screen however long the batch was.
+                        ui.horizontal(|ui| {
+                            ui.add_space((ui.available_width() - 520.0).max(0.0) / 2.0);
+                            let new_batch = egui::Button::new(RichText::new("Start a new batch").size(22.0).strong().color(Color32::WHITE))
+                                .fill(if all { OK_COLOR } else { color })
+                                .corner_radius(8.0)
+                                .min_size(egui::vec2(300.0, 56.0));
+                            if ui.add(new_batch).clicked() {
+                                actions.push(Action::CloseRun);
+                            }
+                            if ui.add(egui::Button::new(RichText::new("Open load log").size(18.0)).min_size(egui::vec2(180.0, 56.0))).clicked() {
+                                actions.push(Action::OpenLog);
+                            }
+                        });
+                        ui.add_space(16.0);
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         if !problems.is_empty() {
                             let lines: Vec<String> = problems
                                 .iter()
@@ -1174,18 +1193,6 @@ impl LoaderApp {
                                 ui.end_row();
                             }
                         });
-                        ui.add_space(20.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space((ui.available_width() - 520.0).max(0.0) / 2.0);
-                            if ui
-                                .add(egui::Button::new(RichText::new("Start a new batch").size(22.0).strong()).min_size(egui::vec2(300.0, 56.0)))
-                                .clicked()
-                            {
-                                actions.push(Action::CloseRun);
-                            }
-                            if ui.add(egui::Button::new(RichText::new("Open load log").size(18.0)).min_size(egui::vec2(180.0, 56.0))).clicked() {
-                                actions.push(Action::OpenLog);
-                            }
                         });
                     });
                 }
