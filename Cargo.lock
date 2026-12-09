@@ -1520,7 +1520,7 @@ dependencies = [
 
 [[package]]
 name = "handwritten_file_loader"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "chrono",
  "eframe",
