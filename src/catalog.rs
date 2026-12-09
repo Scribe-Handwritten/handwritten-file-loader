@@ -101,6 +101,8 @@ impl BinFile {
 
     pub fn range_label(&self) -> String {
         match self.range {
+            // .saf files are named high-to-low ("500-251"); show them the same way.
+            Some((a, b)) if self.media == Media::UsbDrive => format!("{b}-{a}"),
             Some((a, b)) => format!("{a}-{b}"),
             None => "—".into(),
         }
@@ -273,12 +275,18 @@ pub fn scan(roots: &[PathBuf]) -> ScanResult {
     ScanResult { files, unparsed, errors }
 }
 
+/// Order in which chips are loaded. SD cards go low-to-high (1-250 first); USB drives
+/// for the new machines go high-to-low (500-251 first), matching how .saf files are named.
+fn load_order(f: &BinFile) -> Option<i64> {
+    f.range.map(|r| if f.media == Media::UsbDrive { -(r.1 as i64) } else { r.0 as i64 })
+}
+
 fn sort_key(a: &BinFile, b: &BinFile) -> std::cmp::Ordering {
-    (a.number, &a.series, &a.description, a.range.map(|r| r.0), a.in_used_folder, &a.file_name).cmp(&(
+    (a.number, &a.series, &a.description, load_order(a), a.in_used_folder, &a.file_name).cmp(&(
         b.number,
         &b.series,
         &b.description,
-        b.range.map(|r| r.0),
+        load_order(b),
         b.in_used_folder,
         &b.file_name,
     ))
@@ -607,5 +615,24 @@ mod tests {
         let r = search(&files, &[2345], Media::UsbDrive, Kind::Letters, None, false, false);
         assert_eq!(r.matches.len(), 1);
         assert_eq!(r.matches[0].file_name, "Nurture 2345 FF Short Letters_250-001.saf");
+    }
+
+    #[test]
+    fn usb_drives_load_high_range_first() {
+        let files = vec![
+            f("Nurture 2383 NEW Letters_250-001.saf", false),
+            f("Nurture 2383 NEW Letters_500-251.saf", false),
+            f("Nurture 2383 NEW Letters-1-250.bin", false),
+            f("Nurture 2383 NEW Letters-251-500.bin", false),
+        ];
+        let r = search(&files, &[2383], Media::UsbDrive, Kind::Letters, None, false, false);
+        let names: Vec<_> = r.matches.iter().map(|m| m.file_name.as_str()).collect();
+        assert_eq!(names, ["Nurture 2383 NEW Letters_500-251.saf", "Nurture 2383 NEW Letters_250-001.saf"]);
+        assert_eq!(r.matches[0].range_label(), "500-251");
+        assert!(r.range_warnings.is_empty(), "{:?}", r.range_warnings);
+
+        let r = search(&files, &[2383], Media::SdCard, Kind::Letters, None, false, false);
+        assert_eq!(r.matches[0].file_name, "Nurture 2383 NEW Letters-1-250.bin");
+        assert_eq!(r.matches[0].range_label(), "1-250");
     }
 }
